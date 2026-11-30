@@ -1,0 +1,73 @@
+#include "pzc_common.h"
+
+// softmax over dim0 with optional additive mask and ALiBi, one work item per row
+void pzc_soft_max_f32(const float * X, ulong x_off,
+                      const char  * M, ulong m_off,
+                      float       * D, ulong d_off,
+                      long ne0, long ne1, long ne2, long ne3,
+                      long xb1, long xb2, long xb3,
+                      long db1, long db2, long db3,
+                      long mb1, long mb2, long mb3,
+                      long m_ne12, long m_ne13,
+                      float scale, float max_bias,
+                      int has_mask, int mask_f16, int nthreads)
+{
+    const char * x = (const char *) X + x_off;
+    const char * m = (const char *) M + m_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long rows = ne1 * ne2 * ne3;
+
+    // ALiBi constants, same as the CPU implementation
+    const long n_head      = ne2;
+    long n_head_log2 = 1;
+    while (n_head_log2 * 2 <= n_head) {
+        n_head_log2 *= 2;
+    }
+    const float m0 = pow(2.0f, -max_bias / (float) n_head_log2);
+    const float m1 = pow(2.0f, -(max_bias / 2.0f) / (float) n_head_log2);
+
+    for (long r = gid; r < rows; r += nthreads) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
+
+        const float * xr = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+        float       * dr = (float *)       (d + i1*db1 + i2*db2 + i3*db3);
+        const char  * mp = m + i1*mb1 + (i2 % m_ne12)*mb2 + (i3 % m_ne13)*mb3;
+
+        float slope = 1.0f;
+        if (max_bias > 0.0f) {
+            slope = i2 < n_head_log2 ? pow(m0, (float) (i2 + 1))
+                                     : pow(m1, (float) (2*(i2 - n_head_log2) + 1));
+        }
+
+        float vmax = -3.402823466e+38F;
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            float mval = 0.0f;
+            if (has_mask) {
+                mval = mask_f16 ? (float) ((const half *) mp)[i0] : ((const float *) mp)[i0];
+            }
+            const float w = xr[i0]*scale + slope*mval;
+            vmax = w > vmax ? w : vmax;
+        }
+
+        double sum = 0.0;
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            float mval = 0.0f;
+            if (has_mask) {
+                mval = mask_f16 ? (float) ((const half *) mp)[i0] : ((const float *) mp)[i0];
+            }
+            const float e = exp(xr[i0]*scale + slope*mval - vmax);
+            dr[i0] = e;
+            sum += (double) e;
+        }
+
+        const float inv = 1.0f / (float) sum;
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            dr[i0] *= inv;
+        }
+    }
+
+    flush();
+}

@@ -1,0 +1,50 @@
+#include "pzc_common.h"
+
+// split swiglu: dst = silu(gate) * up, one work item per row
+template <typename T>
+static inline void pz_swiglu_split_impl(const T * G, ulong g_off,
+                                        const T * U, ulong u_off,
+                                        T       * D, ulong d_off,
+                                        long ne0, long ne1, long ne2, long ne3,
+                                        long gb1, long gb2, long gb3,
+                                        long ub1, long ub2, long ub3,
+                                        long db1, long db2, long db3,
+                                        int nthreads)
+{
+    const char * g = (const char *) G + g_off;
+    const char * u = (const char *) U + u_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long rows = ne1 * ne2 * ne3;
+
+    for (long r = gid; r < rows; r += nthreads) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
+
+        const T * gr = (const T *) (g + i1*gb1 + i2*gb2 + i3*gb3);
+        const T * ur = (const T *) (u + i1*ub1 + i2*ub2 + i3*ub3);
+        T       * dr = (T *)       (d + i1*db1 + i2*db2 + i3*db3);
+
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            const float gv = (float) gr[i0];
+            const float uv = (float) ur[i0];
+            dr[i0] = (T) ((gv / (1.0f + exp(-gv))) * uv);
+        }
+    }
+
+    flush();
+}
+
+#define PZ_GLU_ARGS(T) \
+    const T * G, ulong g_off, const T * U, ulong u_off, T * D, ulong d_off, \
+    long ne0, long ne1, long ne2, long ne3, \
+    long gb1, long gb2, long gb3, long ub1, long ub2, long ub3, \
+    long db1, long db2, long db3, int nthreads
+
+#define PZ_GLU_CALL(T) \
+    pz_swiglu_split_impl<T>(G, g_off, U, u_off, D, d_off, ne0, ne1, ne2, ne3, \
+        gb1, gb2, gb3, ub1, ub2, ub3, db1, db2, db3, nthreads)
+
+void pzc_swiglu_split_f32(PZ_GLU_ARGS(float)) { PZ_GLU_CALL(float); }
+void pzc_swiglu_split_f16(PZ_GLU_ARGS(half))  { PZ_GLU_CALL(half);  }

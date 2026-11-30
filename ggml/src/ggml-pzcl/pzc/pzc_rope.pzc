@@ -1,0 +1,80 @@
+#include "pzc_common.h"
+
+// rotary position embedding, one work item per row
+// mode 0: NORMAL (pairs 2j, 2j+1), mode 2: NEOX (pairs j, j+n_dims/2)
+template <typename T>
+static inline void pz_rope_impl(const T   * X,   ulong x_off,
+                                const int * POS, ulong pos_off,
+                                T         * Y,   ulong y_off,
+                                long ne0, long ne1, long ne2, long ne3,
+                                long xb1, long xb2, long xb3,
+                                long yb1, long yb2, long yb3,
+                                long pb0,
+                                int n_dims, int mode,
+                                float freq_base, float freq_scale, float attn_factor,
+                                int nthreads)
+{
+    const char * x = (const char *) X + x_off;
+    const char * p = (const char *) POS + pos_off;
+    char       * y = (char *)       Y + y_off;
+
+    const long gid = pz_gid();
+    const long rows = ne1 * ne2 * ne3;
+    const float theta_scale = pow(freq_base, -2.0f / (float) n_dims);
+    const long half_dims = n_dims / 2;
+
+    for (long r = gid; r < rows; r += nthreads) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
+
+        const T * xr = (const T *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+        T       * yr = (T *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+
+        const long pos = (long) *(const int *) (p + i2*pb0);
+
+        float theta = (float) pos;
+
+        if (mode == 2) {
+            for (long j = 0; j < half_dims; ++j) {
+                const float ang = freq_scale * theta;
+                const float c = cos(ang) * attn_factor;
+                const float s = sin(ang) * attn_factor;
+                const float x0 = (float) xr[j];
+                const float x1 = (float) xr[j + half_dims];
+                yr[j]        = (T) (x0*c - x1*s);
+                yr[j + half_dims] = (T) (x0*s + x1*c);
+                theta *= theta_scale;
+            }
+        } else {
+            for (long j = 0; j < half_dims; ++j) {
+                const float ang = freq_scale * theta;
+                const float c = cos(ang) * attn_factor;
+                const float s = sin(ang) * attn_factor;
+                const float x0 = (float) xr[2*j];
+                const float x1 = (float) xr[2*j + 1];
+                yr[2*j]     = (T) (x0*c - x1*s);
+                yr[2*j + 1] = (T) (x0*s + x1*c);
+                theta *= theta_scale;
+            }
+        }
+
+        for (long i0 = n_dims; i0 < ne0; ++i0) {
+            yr[i0] = xr[i0];
+        }
+    }
+
+    flush();
+}
+
+#define PZ_ROPE_ARGS(T) \
+    const T * X, ulong x_off, const int * POS, ulong pos_off, T * Y, ulong y_off, \
+    long ne0, long ne1, long ne2, long ne3, \
+    long xb1, long xb2, long xb3, long yb1, long yb2, long yb3, long pb0, \
+    int n_dims, int mode, float freq_base, float freq_scale, float attn_factor, int nthreads
+
+#define PZ_ROPE_CALL(T) \
+    pz_rope_impl<T>(X, x_off, POS, pos_off, Y, y_off, ne0, ne1, ne2, ne3, \
+        xb1, xb2, xb3, yb1, yb2, yb3, pb0, n_dims, mode, freq_base, freq_scale, attn_factor, nthreads)
+
+void pzc_rope_f32(PZ_ROPE_ARGS(float)) { PZ_ROPE_CALL(float); }
+void pzc_rope_f16(PZ_ROPE_ARGS(half))  { PZ_ROPE_CALL(half);  }

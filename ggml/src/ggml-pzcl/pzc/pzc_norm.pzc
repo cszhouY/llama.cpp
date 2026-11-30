@@ -1,0 +1,39 @@
+#include "pzc_common.h"
+
+// y = x / sqrt(mean(x^2) + eps), one work item per row
+void pzc_rms_norm_f32(const float * X, ulong x_off,
+                      float       * Y, ulong y_off,
+                      long ne0, long ne1, long ne2, long ne3,
+                      long xb1, long xb2, long xb3,
+                      long yb1, long yb2, long yb3,
+                      float eps, int nthreads)
+{
+    const char * x = (const char *) X + x_off;
+    char       * y = (char *)       Y + y_off;
+
+    const long gid = pz_gid();
+    const long rows = ne1 * ne2 * ne3;
+
+    for (long r = gid; r < rows; r += nthreads) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
+
+        const float * xr = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+        float       * yr = (float *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+
+        double sum = 0.0;
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            const float v = xr[i0];
+            sum += (double) (v*v);
+        }
+
+        const float mean  = (float) (sum / (double) ne0);
+        const float scale = 1.0f / sqrt(mean + eps);
+
+        for (long i0 = 0; i0 < ne0; ++i0) {
+            yr[i0] = xr[i0] * scale;
+        }
+    }
+
+    flush();
+}

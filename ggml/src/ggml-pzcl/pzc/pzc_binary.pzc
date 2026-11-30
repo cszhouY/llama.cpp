@@ -1,0 +1,58 @@
+#include "pzc_common.h"
+
+// element-wise add/mul with full 4d broadcast of src1
+template <typename T, bool MUL>
+static inline void pz_binary_impl(const T * A, ulong a_off,
+                                  const T * B, ulong b_off,
+                                  T       * D, ulong d_off,
+                                  long ne0, long ne1, long ne2, long ne3,
+                                  long ne10, long ne11, long ne12, long ne13,
+                                  long ab0, long ab1, long ab2, long ab3,
+                                  long bb0, long bb1, long bb2, long bb3,
+                                  long db0, long db1, long db2, long db3,
+                                  int nthreads)
+{
+    const char * a = (const char *) A + a_off;
+    const char * b = (const char *) B + b_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long total = ne0 * ne1 * ne2 * ne3;
+
+    for (long id = gid; id < total; id += nthreads) {
+        long i0, i1, i2, i3;
+        pz_unravel4(id, ne0, ne1, ne2, &i0, &i1, &i2, &i3);
+
+        const long j0 = i0 % ne10;
+        const long j1 = i1 % ne11;
+        const long j2 = i2 % ne12;
+        const long j3 = i3 % ne13;
+
+        const float av = (float) *(const T *) (a + i0*ab0 + i1*ab1 + i2*ab2 + i3*ab3);
+        const float bv = (float) *(const T *) (b + j0*bb0 + j1*bb1 + j2*bb2 + j3*bb3);
+
+        T * dp = (T *) (d + i0*db0 + i1*db1 + i2*db2 + i3*db3);
+        *dp = (T) (MUL ? av * bv : av + bv);
+    }
+
+    flush();
+}
+
+#define PZ_BINARY_ARGS(T) \
+    const T * A, ulong a_off, const T * B, ulong b_off, T * D, ulong d_off, \
+    long ne0, long ne1, long ne2, long ne3, \
+    long ne10, long ne11, long ne12, long ne13, \
+    long ab0, long ab1, long ab2, long ab3, \
+    long bb0, long bb1, long bb2, long bb3, \
+    long db0, long db1, long db2, long db3, \
+    int nthreads
+
+#define PZ_BINARY_CALL(T, MUL) \
+    pz_binary_impl<T, MUL>(A, a_off, B, b_off, D, d_off, \
+        ne0, ne1, ne2, ne3, ne10, ne11, ne12, ne13, \
+        ab0, ab1, ab2, ab3, bb0, bb1, bb2, bb3, db0, db1, db2, db3, nthreads)
+
+void pzc_add_f32(PZ_BINARY_ARGS(float)) { PZ_BINARY_CALL(float, false); }
+void pzc_add_f16(PZ_BINARY_ARGS(half))  { PZ_BINARY_CALL(half,  false); }
+void pzc_mul_f32(PZ_BINARY_ARGS(float)) { PZ_BINARY_CALL(float, true);  }
+void pzc_mul_f16(PZ_BINARY_ARGS(half))  { PZ_BINARY_CALL(half,  true);  }

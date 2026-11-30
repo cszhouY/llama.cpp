@@ -264,6 +264,12 @@ option(GGML_OPENVINO                        "ggml: use OPENVINO"                
 option(GGML_ET                              "ggml: use ET backend"                            OFF)
 option(GGML_ET_SYSEMU                       "ggml: use ET backend via sysemu"                 OFF)
 
+option(GGML_PZCL                            "ggml: use PEZY-SC3s (PZCL) backend"              OFF)
+set   (GGML_PZCL_SDK_PATH "/opt/pezy/pzsdk" CACHE PATH
+                                            "ggml: PEZY PZSDK path")
+set   (GGML_PZCL_ARCH "sc3"                 CACHE STRING
+                                            "ggml: PZCL kernel target arch")
+
 option(GGML_OPENCL                          "ggml: use OpenCL"                                OFF)
 option(GGML_OPENCL_PROFILING                "ggml: use OpenCL profiling (increases overhead)" OFF)
 option(GGML_OPENCL_EMBED_KERNELS            "ggml: embed kernels"                             ON)

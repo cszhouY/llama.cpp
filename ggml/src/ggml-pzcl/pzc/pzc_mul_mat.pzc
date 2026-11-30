@@ -1,0 +1,184 @@
+#include "pzc_common.h"
+
+// naive matmul: one work item computes one output element
+// dst[m,n] = sum_k src0[k,m] * src1[k,n]
+// src0 row m is contiguous in k, src1 column n is contiguous in k, dst column n is contiguous in m
+
+static inline void pz_index(long idx, int K, int M, int N, int ne12, int ne02, int r2, int r3,
+                            long * aoff, long * boff, long * doff)
+{
+    const int n = (int) (idx % N);
+    const long t = idx / N;
+    const int m = (int) (t % M);
+    const int p = (int) (t / M);
+
+    const int i12 = p % ne12;
+    const int i13 = p / ne12;
+    const int i02 = i12 / r2;
+    const int i03 = i13 / r3;
+
+    *aoff = ((long) i03 * ne02 + i02) * M * K + (long) m * K;
+    *boff = ((long) i13 * ne12 + i12) * N * K + (long) n * K;
+    *doff = ((long) i13 * ne12 + i12) * N * M + (long) n * M + m;
+}
+
+template <bool VEC>
+static inline void pz_mul_mat_f32_impl(const float * A, ulong a_off,
+                                       const float * B, ulong b_off,
+                                       float * D, ulong d_off,
+                                       int K, int M, int N,
+                                       int ne12, int ne02, int r2, int r3,
+                                       int planes, int nthreads)
+{
+    const float * a = (const float *) ((const char *) A + a_off);
+    const float * b = (const float *) ((const char *) B + b_off);
+    float * d = (float *) ((const char *) D + d_off);
+
+    const long gid = (long) get_pid() * get_maxtid() + get_tid();
+    const long gws = (long) nthreads;
+    const long total = (long) planes * M * N;
+
+    for (long idx = gid; idx < total; idx += gws) {
+        long aoff, boff, doff;
+        pz_index(idx, K, M, N, ne12, ne02, r2, r3, &aoff, &boff, &doff);
+
+        const float * ap = a + aoff;
+        const float * bp = b + boff;
+
+        float acc = 0.0f;
+        int k = 0;
+        if (VEC) {
+            for (; k + 4 <= K; k += 4) {
+                const float4 av = *(const float4 *) (ap + k);
+                const float4 bv = *(const float4 *) (bp + k);
+                acc += av.x * bv.x + av.y * bv.y + av.z * bv.z + av.w * bv.w;
+            }
+        }
+        for (; k < K; ++k) {
+            acc += ap[k] * bp[k];
+        }
+        d[doff] = acc;
+    }
+
+    flush();
+}
+
+static inline void pz_mul_mat_f16_impl(const half * A, ulong a_off,
+                                       const float * B, ulong b_off,
+                                       float * D, ulong d_off,
+                                       int K, int M, int N,
+                                       int ne12, int ne02, int r2, int r3,
+                                       int planes, int nthreads)
+{
+    const half * a = (const half *) ((const char *) A + a_off);
+    const float * b = (const float *) ((const char *) B + b_off);
+    float * d = (float *) ((const char *) D + d_off);
+
+    const long gid = (long) get_pid() * get_maxtid() + get_tid();
+    const long gws = (long) nthreads;
+    const long total = (long) planes * M * N;
+
+    for (long idx = gid; idx < total; idx += gws) {
+        long aoff, boff, doff;
+        pz_index(idx, K, M, N, ne12, ne02, r2, r3, &aoff, &boff, &doff);
+
+        const half * ap = a + aoff;
+        const float * bp = b + boff;
+
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            acc += (float) ap[k] * bp[k];
+        }
+        d[doff] = acc;
+    }
+
+    flush();
+}
+
+void pzc_mul_mat_f32(const float * A, ulong a_off,
+                     const float * B, ulong b_off,
+                     float * D, ulong d_off,
+                     int K, int M, int N,
+                     int ne12, int ne02, int r2, int r3,
+                     int planes, int nthreads)
+{
+    pz_mul_mat_f32_impl<false>(A, a_off, B, b_off, D, d_off, K, M, N, ne12, ne02, r2, r3, planes, nthreads);
+}
+
+void pzc_mul_mat_f32_v(const float * A, ulong a_off,
+                       const float * B, ulong b_off,
+                       float * D, ulong d_off,
+                       int K, int M, int N,
+                       int ne12, int ne02, int r2, int r3,
+                       int planes, int nthreads)
+{
+    pz_mul_mat_f32_impl<true>(A, a_off, B, b_off, D, d_off, K, M, N, ne12, ne02, r2, r3, planes, nthreads);
+}
+
+void pzc_mul_mat_f16(const half * A, ulong a_off,
+                     const float * B, ulong b_off,
+                     float * D, ulong d_off,
+                     int K, int M, int N,
+                     int ne12, int ne02, int r2, int r3,
+                     int planes, int nthreads)
+{
+    pz_mul_mat_f16_impl(A, a_off, B, b_off, D, d_off, K, M, N, ne12, ne02, r2, r3, planes, nthreads);
+}
+
+// strided variant: operands are permuted views, dim0 contiguous and strided otherwise
+template <typename T>
+static inline void pz_mul_mat_strided_impl(const T     * A, ulong a_off,
+                                           const float * B, ulong b_off,
+                                           float       * D, ulong d_off,
+                                           int K, int M, int N,
+                                           int ne12, int ne02, int r2, int r3,
+                                           int planes,
+                                           long ab1, long ab2, long ab3,
+                                           long bb1, long bb2, long bb3,
+                                           long db1, long db2, long db3,
+                                           int nthreads)
+{
+    const char * a = (const char *) A + a_off;
+    const char * b = (const char *) B + b_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long total = (long) planes * M * N;
+
+    for (long idx = gid; idx < total; idx += nthreads) {
+        const int n = (int) (idx % N);
+        const long t = idx / N;
+        const int m = (int) (t % M);
+        const int p = (int) (t / M);
+
+        const int i12 = p % ne12;
+        const int i13 = p / ne12;
+        const int i02 = i12 / r2;
+        const int i03 = i13 / r3;
+
+        const T     * ap = (const T *)     (a + m*ab1 + i02*ab2 + i03*ab3);
+        const float * bp = (const float *) (b + n*bb1 + i12*bb2 + i13*bb3);
+        float       * dp = (float *)       (d + m*4 + n*db1 + i12*db2 + i13*db3);
+
+        float acc = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            acc += (float) ap[k] * bp[k];
+        }
+        *dp = acc;
+    }
+
+    flush();
+}
+
+#define PZ_MM_STRIDED_ARGS(T) \
+    const T * A, ulong a_off, const float * B, ulong b_off, float * D, ulong d_off, \
+    int K, int M, int N, int ne12, int ne02, int r2, int r3, int planes, \
+    long ab1, long ab2, long ab3, long bb1, long bb2, long bb3, \
+    long db1, long db2, long db3, int nthreads
+
+#define PZ_MM_STRIDED_CALL(T) \
+    pz_mul_mat_strided_impl<T>(A, a_off, B, b_off, D, d_off, K, M, N, ne12, ne02, r2, r3, planes, \
+        ab1, ab2, ab3, bb1, bb2, bb3, db1, db2, db3, nthreads)
+
+void pzc_mul_mat_strided_f32(PZ_MM_STRIDED_ARGS(float)) { PZ_MM_STRIDED_CALL(float); }
+void pzc_mul_mat_strided_f16(PZ_MM_STRIDED_ARGS(half))  { PZ_MM_STRIDED_CALL(half);  }
