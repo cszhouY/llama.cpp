@@ -94,6 +94,7 @@ The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-or
 | [Vulkan](docs/build.md#vulkan) | GPU |
 | [WebGPU](docs/build.md#webgpu) | All |
 | [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+| [PZCL](docs/build.md#pzcl) | **PEZY-SC3s** |
 
 ## Documentation
 

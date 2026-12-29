@@ -1,14 +1,15 @@
 #include "pzc_common.h"
 
-// get_rows: dst row r = src0 row idx[r], output is contiguous f32 (or raw copy)
-template <typename ST, typename DT, bool CONV>
-static inline void pz_get_rows_impl(const ST * S, ulong s_off,
-                                    const int * IDX, ulong i_off,
-                                    DT       * D, ulong d_off,
-                                    long nc, long ne10, long ne11, long ne12,
-                                    long sb1, long sb2, long sb3,
-                                    long ib0, long ib1, long ib2,
-                                    int nthreads)
+// pzc_get_rows_f16: gather f16 table rows into a contiguous f32 output.
+//   S: f16 table with row byte strides sb1..sb3; IDX: i32 row indices with
+//   byte strides ib0..ib2; D: contiguous f32 output. One work item per output
+//   row r over [ne10, ne11, ne12]; source row = IDX[...], copy nc elements.
+void pzc_get_rows_f16(const half * S, ulong s_off,
+                      const int  * IDX, ulong i_off,
+                      float      * D, ulong d_off,
+                      long nc, long ne10, long ne11, long ne12,
+                      long sb1, long sb2, long sb3,
+                      long ib0, long ib1, long ib2)
 {
     const char * s = (const char *) S + s_off;
     const char * i = (const char *) IDX + i_off;
@@ -16,8 +17,9 @@ static inline void pz_get_rows_impl(const ST * S, ulong s_off,
 
     const long gid = pz_gid();
     const long rows = ne10 * ne11 * ne12;
+    const int  n = (int) nc;
 
-    for (long r = gid; r < rows; r += nthreads) {
+    for (long r = gid; r < rows; r += pz_nthreads()) {
         long i12 = r / (ne11 * ne10);
         long rem = r - i12 * ne11 * ne10;
         long i11 = rem / ne10;
@@ -25,29 +27,79 @@ static inline void pz_get_rows_impl(const ST * S, ulong s_off,
 
         const long row = (long) *(const int *) (i + i10*ib0 + i11*ib1 + i12*ib2);
 
-        const ST * sp = (const ST *) (s + row*sb1 + i11*sb2 + i12*sb3);
-        DT       * dp = (DT *)       (d + r*nc*(long)sizeof(DT));
+        const half * sp = (const half *) (s + row*sb1 + i11*sb2 + i12*sb3);
+        float      * dp = (float *)      (d + r*nc*(long)sizeof(float));
 
-        for (long k = 0; k < nc; ++k) {
-            dp[k] = CONV ? (DT) (float) sp[k] : (DT) sp[k];
+        int k = 0;
+        if (pz_al8(sp) && pz_al16(dp)) {
+            for (; k + 8 <= n; k += 8) {
+                *(float4 *) (dp + k)     = pz_h2f4(*(const half4 *) (sp + k));
+                *(float4 *) (dp + k + 4) = pz_h2f4(*(const half4 *) (sp + k + 4));
+            }
+        }
+        for (; k < n; ++k) {
+            dp[k] = (float) sp[k];
         }
     }
 
     flush();
 }
 
-// set_rows: in-place write of dst rows selected by idx
-template <typename IT>
-static inline void pz_set_rows_bytes_impl(const char * S, ulong s_off,
-                                          const IT   * IDX, ulong i_off,
-                                          char       * D, ulong d_off,
-                                          long nc_bytes, long nr,
-                                          long ne1, long ne02, long ne03,
-                                          long ne11, long ne12,
-                                          long sb1, long sb2, long sb3,
-                                          long ib0, long ib1, long ib2,
-                                          long db1, long db2, long db3,
-                                          int nthreads)
+// pzc_get_rows_u32: gather raw u32 rows (same contract as pzc_get_rows_f16).
+void pzc_get_rows_u32(const unsigned int * S, ulong s_off,
+                      const int          * IDX, ulong i_off,
+                      unsigned int       * D, ulong d_off,
+                      long nc, long ne10, long ne11, long ne12,
+                      long sb1, long sb2, long sb3,
+                      long ib0, long ib1, long ib2)
+{
+    const char * s = (const char *) S + s_off;
+    const char * i = (const char *) IDX + i_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long rows = ne10 * ne11 * ne12;
+    const long nb = nc * (long) sizeof(unsigned int);
+
+    for (long r = gid; r < rows; r += pz_nthreads()) {
+        long i12 = r / (ne11 * ne10);
+        long rem = r - i12 * ne11 * ne10;
+        long i11 = rem / ne10;
+        long i10 = rem - i11 * ne10;
+
+        const long row = (long) *(const int *) (i + i10*ib0 + i11*ib1 + i12*ib2);
+
+        const char * sp = s + row*sb1 + i11*sb2 + i12*sb3;
+        char       * dp = d + r*nb;
+
+        long k = 0;
+        if (pz_al16(sp) && pz_al16(dp)) {
+            for (; k + 16 <= nb; k += 16) {
+                *(uint4 *) (dp + k) = *(const uint4 *) (sp + k);
+            }
+        }
+        for (; k < nb; ++k) {
+            dp[k] = sp[k];
+        }
+    }
+
+    flush();
+}
+
+// pzc_set_rows_bytes_i32: scatter raw rows into a table (i32 indices).
+//   S: source rows [nr, ne02, ne03] with byte strides sb1..sb3; IDX: i32
+//   indices with strides ib0..ib2 (broadcast by ne11/ne12); D: destination
+//   table with ne1 rows and byte strides db1..db3. Each item copies nc_bytes
+//   bytes into row i1; out-of-range indices are skipped.
+void pzc_set_rows_bytes_i32(const char * S, ulong s_off,
+                            const int  * IDX, ulong i_off,
+                            char       * D, ulong d_off,
+                            long nc_bytes, long nr,
+                            long ne1, long ne02, long ne03,
+                            long ne11, long ne12,
+                            long sb1, long sb2, long sb3,
+                            long ib0, long ib1, long ib2,
+                            long db1, long db2, long db3)
 {
     const char * s = S + s_off;
     const char * i = (const char *) IDX + i_off;
@@ -56,11 +108,11 @@ static inline void pz_set_rows_bytes_impl(const char * S, ulong s_off,
     const long gid = pz_gid();
     const long total = nr * ne02 * ne03;
 
-    for (long rr = gid; rr < total; rr += nthreads) {
+    for (long rr = gid; rr < total; rr += pz_nthreads()) {
         long ip = rr % nr; long t = rr / nr;
         long i02 = t % ne02; long i03 = t / ne02;
 
-        const long i1 = (long) *(const IT *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
+        const long i1 = (long) *(const int *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
         if (i1 < 0 || i1 >= ne1) {
             continue;
         }
@@ -68,7 +120,13 @@ static inline void pz_set_rows_bytes_impl(const char * S, ulong s_off,
         const char * sp = s + ip*sb1 + i02*sb2 + i03*sb3;
         char       * dp = d + i1*db1 + i02*db2 + i03*db3;
 
-        for (long k = 0; k < nc_bytes; ++k) {
+        long k = 0;
+        if (pz_al16(sp) && pz_al16(dp)) {
+            for (; k + 16 <= nc_bytes; k += 16) {
+                *(uint4 *) (dp + k) = *(const uint4 *) (sp + k);
+            }
+        }
+        for (; k < nc_bytes; ++k) {
             dp[k] = sp[k];
         }
     }
@@ -76,17 +134,62 @@ static inline void pz_set_rows_bytes_impl(const char * S, ulong s_off,
     flush();
 }
 
-template <typename IT>
-static inline void pz_set_rows_f32_to_f16_impl(const float * S, ulong s_off,
-                                               const IT    * IDX, ulong i_off,
-                                               half        * D, ulong d_off,
-                                               long nc, long nr,
-                                               long ne1, long ne02, long ne03,
-                                               long ne11, long ne12,
-                                               long sb1, long sb2, long sb3,
-                                               long ib0, long ib1, long ib2,
-                                               long db1, long db2, long db3,
-                                               int nthreads)
+// pzc_set_rows_bytes_i64: same as pzc_set_rows_bytes_i32 with i64 indices.
+void pzc_set_rows_bytes_i64(const char * S, ulong s_off,
+                            const long * IDX, ulong i_off,
+                            char       * D, ulong d_off,
+                            long nc_bytes, long nr,
+                            long ne1, long ne02, long ne03,
+                            long ne11, long ne12,
+                            long sb1, long sb2, long sb3,
+                            long ib0, long ib1, long ib2,
+                            long db1, long db2, long db3)
+{
+    const char * s = S + s_off;
+    const char * i = (const char *) IDX + i_off;
+    char       * d = D + d_off;
+
+    const long gid = pz_gid();
+    const long total = nr * ne02 * ne03;
+
+    for (long rr = gid; rr < total; rr += pz_nthreads()) {
+        long ip = rr % nr; long t = rr / nr;
+        long i02 = t % ne02; long i03 = t / ne02;
+
+        const long i1 = *(const long *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
+        if (i1 < 0 || i1 >= ne1) {
+            continue;
+        }
+
+        const char * sp = s + ip*sb1 + i02*sb2 + i03*sb3;
+        char       * dp = d + i1*db1 + i02*db2 + i03*db3;
+
+        long k = 0;
+        if (pz_al16(sp) && pz_al16(dp)) {
+            for (; k + 16 <= nc_bytes; k += 16) {
+                *(uint4 *) (dp + k) = *(const uint4 *) (sp + k);
+            }
+        }
+        for (; k < nc_bytes; ++k) {
+            dp[k] = sp[k];
+        }
+    }
+
+    flush();
+}
+
+// pzc_set_rows_f32_to_f16_i32: scatter f32 rows into an f16 table (i32 indices).
+//   Same scatter contract as pzc_set_rows_bytes_i32; each item converts nc f32
+//   elements to f16.
+void pzc_set_rows_f32_to_f16_i32(const float * S, ulong s_off,
+                                 const int   * IDX, ulong i_off,
+                                 half        * D, ulong d_off,
+                                 long nc, long nr,
+                                 long ne1, long ne02, long ne03,
+                                 long ne11, long ne12,
+                                 long sb1, long sb2, long sb3,
+                                 long ib0, long ib1, long ib2,
+                                 long db1, long db2, long db3)
 {
     const char * s = (const char *) S + s_off;
     const char * i = (const char *) IDX + i_off;
@@ -94,12 +197,13 @@ static inline void pz_set_rows_f32_to_f16_impl(const float * S, ulong s_off,
 
     const long gid = pz_gid();
     const long total = nr * ne02 * ne03;
+    const int  n = (int) nc;
 
-    for (long rr = gid; rr < total; rr += nthreads) {
+    for (long rr = gid; rr < total; rr += pz_nthreads()) {
         long ip = rr % nr; long t = rr / nr;
         long i02 = t % ne02; long i03 = t / ne02;
 
-        const long i1 = (long) *(const IT *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
+        const long i1 = (long) *(const int *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
         if (i1 < 0 || i1 >= ne1) {
             continue;
         }
@@ -107,7 +211,14 @@ static inline void pz_set_rows_f32_to_f16_impl(const float * S, ulong s_off,
         const float * sp = (const float *) (s + ip*sb1 + i02*sb2 + i03*sb3);
         half        * dp = (half *)        (d + i1*db1 + i02*db2 + i03*db3);
 
-        for (long k = 0; k < nc; ++k) {
+        int k = 0;
+        if (pz_al16(sp) && pz_al8(dp)) {
+            for (; k + 8 <= n; k += 8) {
+                *(half4 *) (dp + k)     = pz_f2h4(*(const float4 *) (sp + k));
+                *(half4 *) (dp + k + 4) = pz_f2h4(*(const float4 *) (sp + k + 4));
+            }
+        }
+        for (; k < n; ++k) {
             dp[k] = (half) sp[k];
         }
     }
@@ -115,43 +226,48 @@ static inline void pz_set_rows_f32_to_f16_impl(const float * S, ulong s_off,
     flush();
 }
 
-#define PZ_GET_ROWS_ARGS(ST, DT) \
-    const ST * S, ulong s_off, const int * IDX, ulong i_off, DT * D, ulong d_off, \
-    long nc, long ne10, long ne11, long ne12, \
-    long sb1, long sb2, long sb3, long ib0, long ib1, long ib2, int nthreads
+// pzc_set_rows_f32_to_f16_i64: same as pzc_set_rows_f32_to_f16_i32 with i64 indices.
+void pzc_set_rows_f32_to_f16_i64(const float * S, ulong s_off,
+                                 const long  * IDX, ulong i_off,
+                                 half        * D, ulong d_off,
+                                 long nc, long nr,
+                                 long ne1, long ne02, long ne03,
+                                 long ne11, long ne12,
+                                 long sb1, long sb2, long sb3,
+                                 long ib0, long ib1, long ib2,
+                                 long db1, long db2, long db3)
+{
+    const char * s = (const char *) S + s_off;
+    const char * i = (const char *) IDX + i_off;
+    char       * d = (char *)       D + d_off;
 
-void pzc_get_rows_f16(PZ_GET_ROWS_ARGS(half, float)) {
-    pz_get_rows_impl<half, float, true>(S, s_off, IDX, i_off, D, d_off, nc, ne10, ne11, ne12,
-        sb1, sb2, sb3, ib0, ib1, ib2, nthreads);
+    const long gid = pz_gid();
+    const long total = nr * ne02 * ne03;
+    const int  n = (int) nc;
+
+    for (long rr = gid; rr < total; rr += pz_nthreads()) {
+        long ip = rr % nr; long t = rr / nr;
+        long i02 = t % ne02; long i03 = t / ne02;
+
+        const long i1 = *(const long *) (i + ip*ib0 + (i02%ne11)*ib1 + (i03%ne12)*ib2);
+        if (i1 < 0 || i1 >= ne1) {
+            continue;
+        }
+
+        const float * sp = (const float *) (s + ip*sb1 + i02*sb2 + i03*sb3);
+        half        * dp = (half *)        (d + i1*db1 + i02*db2 + i03*db3);
+
+        int k = 0;
+        if (pz_al16(sp) && pz_al8(dp)) {
+            for (; k + 8 <= n; k += 8) {
+                *(half4 *) (dp + k)     = pz_f2h4(*(const float4 *) (sp + k));
+                *(half4 *) (dp + k + 4) = pz_f2h4(*(const float4 *) (sp + k + 4));
+            }
+        }
+        for (; k < n; ++k) {
+            dp[k] = (half) sp[k];
+        }
+    }
+
+    flush();
 }
-
-void pzc_get_rows_u32(PZ_GET_ROWS_ARGS(unsigned int, unsigned int)) {
-    pz_get_rows_impl<unsigned int, unsigned int, false>(S, s_off, IDX, i_off, D, d_off, nc, ne10, ne11, ne12,
-        sb1, sb2, sb3, ib0, ib1, ib2, nthreads);
-}
-
-#define PZ_SET_ROWS_ARGS(IT) \
-    const char * S, ulong s_off, const IT * IDX, ulong i_off, char * D, ulong d_off, \
-    long nc_bytes, long nr, long ne1, long ne02, long ne03, long ne11, long ne12, \
-    long sb1, long sb2, long sb3, long ib0, long ib1, long ib2, \
-    long db1, long db2, long db3, int nthreads
-
-#define PZ_SET_ROWS_CALL(IT) \
-    pz_set_rows_bytes_impl<IT>(S, s_off, IDX, i_off, D, d_off, nc_bytes, nr, ne1, ne02, ne03, ne11, ne12, \
-        sb1, sb2, sb3, ib0, ib1, ib2, db1, db2, db3, nthreads)
-
-void pzc_set_rows_bytes_i32(PZ_SET_ROWS_ARGS(int))  { PZ_SET_ROWS_CALL(int);  }
-void pzc_set_rows_bytes_i64(PZ_SET_ROWS_ARGS(long)) { PZ_SET_ROWS_CALL(long); }
-
-#define PZ_SET_ROWS_F16_ARGS(IT) \
-    const float * S, ulong s_off, const IT * IDX, ulong i_off, half * D, ulong d_off, \
-    long nc, long nr, long ne1, long ne02, long ne03, long ne11, long ne12, \
-    long sb1, long sb2, long sb3, long ib0, long ib1, long ib2, \
-    long db1, long db2, long db3, int nthreads
-
-#define PZ_SET_ROWS_F16_CALL(IT) \
-    pz_set_rows_f32_to_f16_impl<IT>(S, s_off, IDX, i_off, D, d_off, nc, nr, ne1, ne02, ne03, ne11, ne12, \
-        sb1, sb2, sb3, ib0, ib1, ib2, db1, db2, db3, nthreads)
-
-void pzc_set_rows_f32_to_f16_i32(PZ_SET_ROWS_F16_ARGS(int))  { PZ_SET_ROWS_F16_CALL(int);  }
-void pzc_set_rows_f32_to_f16_i64(PZ_SET_ROWS_F16_ARGS(long)) { PZ_SET_ROWS_F16_CALL(long); }

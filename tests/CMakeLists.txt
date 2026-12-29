@@ -366,6 +366,20 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+llama_build(test-flash-attn-perf.cpp LINK ggml Threads::Threads)
+llama_build(test-pzcl-flash-attn.cpp LINK ggml Threads::Threads)
+
+llama_build(test-pzcl-mul-mat-perf.cpp LINK ggml Threads::Threads)
+if (GGML_PZCL)
+    # Link libpzcl into the test executable at startup: the PZCL backend is
+    # loaded as a MODULE via dlopen(RTLD_LOCAL), so without this libpzcl is not
+    # in the global symbol table and pezy_test/pzperf's LD_PRELOAD hook cannot
+    # resolve pzcl symbols.
+    target_link_options(test-pzcl-mul-mat-perf PRIVATE "-Wl,--no-as-needed")
+    target_link_libraries(test-pzcl-mul-mat-perf PRIVATE "${GGML_PZCL_SDK_PATH}/lib/libpzcl.so")
+    set_property(TARGET test-pzcl-mul-mat-perf APPEND PROPERTY BUILD_RPATH "${GGML_PZCL_SDK_PATH}/lib")
+endif()
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
 if (BUILD_SHARED_LIBS)

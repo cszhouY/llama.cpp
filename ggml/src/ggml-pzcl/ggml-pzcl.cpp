@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +22,9 @@
 #include <CL/cl.hpp>
 
 // kernel binary, compiled at build time and loaded at runtime
-static const char * GGML_PZCL_KERNEL_NAME = "ggml-pzcl-kernel.pz";
+static const char * GGML_PZCL_KERNEL_NAME     = "ggml-pzcl-kernel.pz";
+static const char * GGML_PZCL_FA_KERNEL_NAME  = "ggml-pzcl-fa-kernel.pz";
+static const char * GGML_PZCL_F32_KERNEL_NAME = "ggml-pzcl-f32-kernel.pz";
 
 static std::string pzcl_dirname(const std::string & path) {
     const size_t pos = path.find_last_of('/');
@@ -80,9 +83,9 @@ struct ggml_pzcl_device_context {
     cl::Context      context;
     cl::CommandQueue queue;
     cl::Program      program;
-    cl::Kernel       k_mul_mat_f32;
-    cl::Kernel       k_mul_mat_f32_v;
-    cl::Kernel       k_mul_mat_f16;
+    cl::Program      f32_program;
+    cl::Kernel       k_mul_mat_A_BT;
+    cl::Kernel       k_mul_mat_f16_f32;
     cl::Kernel       k_mul_mat_strided_f32;
     cl::Kernel       k_mul_mat_strided_f16;
     cl::Kernel       k_dup_bytes;
@@ -91,6 +94,7 @@ struct ggml_pzcl_device_context {
     cl::Kernel       k_mul_f32;
     cl::Kernel       k_mul_f16;
     cl::Kernel       k_rms_norm_f32;
+    cl::Buffer       rms_scratch;
     cl::Kernel       k_rope_f32;
     cl::Kernel       k_rope_f16;
     cl::Kernel       k_swiglu_split_f32;
@@ -103,6 +107,15 @@ struct ggml_pzcl_device_context {
     cl::Kernel       k_set_rows_f32_to_f16_i32;
     cl::Kernel       k_set_rows_f32_to_f16_i64;
 
+    // flash attention module (separate .pz: built with -pz-no-callee-saved)
+    cl::Program      fa_program;
+    bool             fa_available = false;
+    cl::Kernel       k_flash_attn;
+    cl::Kernel       k_flash_decode;
+    bool             fa_decode_available = false;
+    cl::Buffer       fa_scratch;
+    size_t           fa_scratch_bytes = 0;
+
     std::mutex         mutex;
     std::atomic<size_t> used_bytes {0};
 };
@@ -110,6 +123,38 @@ struct ggml_pzcl_device_context {
 static ggml_pzcl_device_context & pzcl_ctx() {
     static ggml_pzcl_device_context * ctx = new ggml_pzcl_device_context();
     return *ctx;
+}
+
+static cl_int pzcl_set_stack(cl::Kernel & kernel, size_t bytes) {
+    typedef cl_int (CL_API_CALL * pfn_set_stack)(cl_kernel, size_t);
+
+    static pfn_set_stack fn = (pfn_set_stack) clGetExtensionFunctionAddress("pezy_set_per_thread_stack_size");
+    if (fn == nullptr) {
+        return CL_INVALID_OPERATION;
+    }
+    return fn(kernel(), bytes);
+}
+
+// dedicated buffer for the flash attention workspace (city KV buffers + K^T + mask table)
+// graph_compute holds ctx.mutex; caller must not lock
+static cl_mem pzcl_fa_scratch(ggml_pzcl_device_context & ctx, size_t bytes) {
+    if (ctx.fa_scratch_bytes < bytes) {
+        if (ctx.fa_scratch_bytes > 0) {
+            PZCL_CHECK(clFinish(ctx.queue()));
+            ctx.used_bytes -= ctx.fa_scratch_bytes;
+            ctx.fa_scratch = cl::Buffer();
+        }
+
+        cl_int status = CL_SUCCESS;
+        ctx.fa_scratch = cl::Buffer(ctx.context, CL_MEM_READ_WRITE, bytes, nullptr, &status);
+        if (status != CL_SUCCESS) {
+            GGML_ABORT("%s: failed to allocate %zu bytes (%d)", __func__, bytes, (int) status);
+        }
+        ctx.fa_scratch_bytes = bytes;
+        ctx.used_bytes += bytes;
+    }
+
+    return ctx.fa_scratch();
 }
 
 static void pzcl_init_impl() {
@@ -176,6 +221,23 @@ static void pzcl_init_impl() {
         ctx.context = cl::Context(ctx.device);
         ctx.queue   = cl::CommandQueue(ctx.context, ctx.device, 0);
 
+#ifdef GGML_PZCL_PROFILE
+        // enable the PZCL runtime profile mode so that all kernels launched
+        // by this backend are sampled (PE run/stall/wait + cache counters)
+        {
+            typedef cl_int (CL_API_CALL * pfn_set_profile)(cl_context, size_t, cl_bool);
+            auto set_pe    = (pfn_set_profile) clGetExtensionFunctionAddress("pezy_set_profile");
+            auto set_cache = (pfn_set_profile) clGetExtensionFunctionAddress("pezy_set_profile_cache");
+            if (set_pe != nullptr) {
+                PZCL_CHECK(set_pe(ctx.context(), 0, CL_TRUE));
+            }
+            if (set_cache != nullptr) {
+                PZCL_CHECK(set_cache(ctx.context(), 0, CL_TRUE));
+            }
+            GGML_LOG_INFO("%s: PZCL kernel profiling enabled\n", __func__);
+        }
+#endif
+
         const char * env = std::getenv("GGML_PZCL_KERNEL");
 
         std::string pz_path;
@@ -207,9 +269,84 @@ static void pzcl_init_impl() {
         std::vector<cl::Device> devices_used = { ctx.device };
         ctx.program = cl::Program(ctx.context, devices_used, binaries, nullptr, nullptr);
 
-        ctx.k_mul_mat_f32   = cl::Kernel(ctx.program, "mul_mat_f32");
-        ctx.k_mul_mat_f32_v = cl::Kernel(ctx.program, "mul_mat_f32_v");
-        ctx.k_mul_mat_f16   = cl::Kernel(ctx.program, "mul_mat_f16");
+        // optional flash attention module, built with -pz-no-callee-saved (1 KB thread stack)
+        {
+            const char * fa_env = std::getenv("GGML_PZCL_FA_KERNEL");
+            std::string fa_path;
+            if (fa_env != nullptr) {
+                fa_path = fa_env;
+            } else {
+                const std::string dir = pzcl_self_dir();
+                fa_path = dir.empty() ? std::string(GGML_PZCL_FA_KERNEL_NAME) : dir + "/" + GGML_PZCL_FA_KERNEL_NAME;
+            }
+
+            std::vector<uint8_t> fa_pz;
+            if (!pzcl_read_file(fa_path, fa_pz) && fa_env == nullptr) {
+                fa_path = GGML_PZCL_FA_KERNEL_NAME;
+                pzcl_read_file(fa_path, fa_pz);
+            }
+
+            if (!fa_pz.empty()) {
+                try {
+                    GGML_LOG_INFO("%s: loading PZCL FA kernel '%s' (%zu bytes)\n", __func__, fa_path.c_str(), fa_pz.size());
+
+                    cl::Program::Binaries fa_binaries;
+                    fa_binaries.push_back(std::make_pair((const void *) fa_pz.data(), fa_pz.size()));
+                    ctx.fa_program = cl::Program(ctx.context, devices_used, fa_binaries, nullptr, nullptr);
+
+                    ctx.k_flash_attn = cl::Kernel(ctx.fa_program, "flash_attn_fwd_hdim128");
+                    pzcl_set_stack(ctx.k_flash_attn, 1024);
+                    ctx.fa_available = true;
+                    try {
+                        ctx.k_flash_decode = cl::Kernel(ctx.fa_program, "flash_decode_hdim128");
+                        pzcl_set_stack(ctx.k_flash_decode, 2048);
+                        ctx.fa_decode_available = true;
+                    } catch (const cl::Error &) {
+                        ctx.fa_decode_available = false;
+                        ctx.k_flash_decode = cl::Kernel();
+                    }
+                } catch (const cl::Error & e) {
+                    GGML_LOG_INFO("%s: failed to load FA kernel: %d (%s)\n", __func__, (int) e.err(), e.what());
+                }
+            } else {
+                GGML_LOG_INFO("%s: FA kernel '%s' not found, FLASH_ATTN_EXT stays on CPU\n", __func__, fa_path.c_str());
+            }
+        }
+
+        // dedicated f32 GEMM module, built with -pz-no-callee-saved (1 KB thread stack)
+        {
+            const char * f32_env = std::getenv("GGML_PZCL_F32_KERNEL");
+            std::string f32_path;
+            if (f32_env != nullptr) {
+                f32_path = f32_env;
+            } else {
+                const std::string dir = pzcl_self_dir();
+                f32_path = dir.empty() ? std::string(GGML_PZCL_F32_KERNEL_NAME) : dir + "/" + GGML_PZCL_F32_KERNEL_NAME;
+            }
+
+            std::vector<uint8_t> f32_pz;
+            if (!pzcl_read_file(f32_path, f32_pz) && f32_env == nullptr) {
+                f32_path = GGML_PZCL_F32_KERNEL_NAME;
+                pzcl_read_file(f32_path, f32_pz);
+            }
+
+            if (f32_pz.empty()) {
+                GGML_ABORT("%s: required PZCL f32 kernel '%s' not found", __func__, f32_path.c_str());
+            }
+
+            GGML_LOG_INFO("%s: loading PZCL f32 kernel '%s' (%zu bytes)\n", __func__, f32_path.c_str(), f32_pz.size());
+
+            cl::Program::Binaries f32_binaries;
+            f32_binaries.push_back(std::make_pair((const void *) f32_pz.data(), f32_pz.size()));
+            ctx.f32_program = cl::Program(ctx.context, devices_used, f32_binaries, nullptr, nullptr);
+
+            // single f32 kernel: computes D = A * B^T (activation * weight^T),
+            // packing weight (B) tiles into 16 KB of the PE LM.
+            ctx.k_mul_mat_A_BT = cl::Kernel(ctx.f32_program, "mul_mat_A_BT");
+            PZCL_CHECK(pzcl_set_stack(ctx.k_mul_mat_A_BT, 1024));
+            ctx.k_mul_mat_f16_f32 = cl::Kernel(ctx.f32_program, "mul_mat_f16_f32");
+            PZCL_CHECK(pzcl_set_stack(ctx.k_mul_mat_f16_f32, 1024));
+        }
         ctx.k_mul_mat_strided_f32 = cl::Kernel(ctx.program, "mul_mat_strided_f32");
         ctx.k_mul_mat_strided_f16 = cl::Kernel(ctx.program, "mul_mat_strided_f16");
         ctx.k_dup_bytes     = cl::Kernel(ctx.program, "dup_bytes");
@@ -218,8 +355,11 @@ static void pzcl_init_impl() {
         ctx.k_mul_f32       = cl::Kernel(ctx.program, "mul_f32");
         ctx.k_mul_f16       = cl::Kernel(ctx.program, "mul_f16");
         ctx.k_rms_norm_f32  = cl::Kernel(ctx.program, "rms_norm_f32");
+        PZCL_CHECK(pzcl_set_stack(ctx.k_rms_norm_f32, 1024));
         ctx.k_rope_f32      = cl::Kernel(ctx.program, "rope_f32");
         ctx.k_rope_f16      = cl::Kernel(ctx.program, "rope_f16");
+        PZCL_CHECK(pzcl_set_stack(ctx.k_rope_f32, 2048));
+        PZCL_CHECK(pzcl_set_stack(ctx.k_rope_f16, 2048));
         ctx.k_swiglu_split_f32 = cl::Kernel(ctx.program, "swiglu_split_f32");
         ctx.k_swiglu_split_f16 = cl::Kernel(ctx.program, "swiglu_split_f16");
         ctx.k_soft_max_f32     = cl::Kernel(ctx.program, "soft_max_f32");
@@ -230,7 +370,12 @@ static void pzcl_init_impl() {
         ctx.k_set_rows_f32_to_f16_i32 = cl::Kernel(ctx.program, "set_rows_f32_to_f16_i32");
         ctx.k_set_rows_f32_to_f16_i64 = cl::Kernel(ctx.program, "set_rows_f32_to_f16_i64");
 
+        // rms_norm PE partial sums: one double per PE
+        ctx.rms_scratch = cl::Buffer(ctx.context, CL_MEM_READ_WRITE,
+                                     (size_t) ctx.pe_count * sizeof(double));
+
         ctx.available = true;
+
         GGML_LOG_INFO("%s: PEZY device '%s', work size %zu, %d PEs\n",
                       __func__, ctx.name.c_str(), ctx.global_work_size, ctx.pe_count);
     } catch (const cl::Error & e) {
@@ -538,15 +683,11 @@ static void ggml_pzcl_mul_mat(const ggml_tensor * dst) {
     ggml_pzcl_device_context & ctx = pzcl_ctx();
 
     const bool contiguous = ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
+    const bool use_abt = contiguous && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
 
     cl_kernel kernel;
     if (contiguous) {
-        if (src0->type == GGML_TYPE_F32) {
-            const bool use_vec = K % 4 == 0 && a_off % 16 == 0 && b_off % 16 == 0;
-            kernel = use_vec ? ctx.k_mul_mat_f32_v() : ctx.k_mul_mat_f32();
-        } else {
-            kernel = ctx.k_mul_mat_f16();
-        }
+        kernel = src0->type == GGML_TYPE_F32 ? ctx.k_mul_mat_A_BT() : ctx.k_mul_mat_f16_f32();
     } else {
         kernel = src0->type == GGML_TYPE_F32 ? ctx.k_mul_mat_strided_f32() : ctx.k_mul_mat_strided_f16();
     }
@@ -559,9 +700,37 @@ static void ggml_pzcl_mul_mat(const ggml_tensor * dst) {
     const cl_int   c_r2    = (cl_int) (ne12 / ne02);
     const cl_int   c_r3    = (cl_int) (ne13 / ne03);
     const cl_int   c_planes   = planes;
-    const cl_int   c_nthreads = (cl_int) ctx.global_work_size;
 
     cl_uint i = 0;
+    if (use_abt) {
+        // Only the backend maps ggml tensors to kernel A/B:
+        //   kernel A = activation src1, shape [K, M=ne11, a_ne_2, a_ne_3]
+        //   kernel B = weight    src0, shape [K, N=ne01, b_ne_2, b_ne_3]
+        const cl_mem   a_act_mem = b_mem;
+        const cl_ulong a_act_off = b_off;
+        const cl_mem   b_w_mem   = a_mem;
+        const cl_ulong b_w_off   = a_off;
+        const cl_int   c_M_abt   = (cl_int) ne11; // A rows (activation seq)
+        const cl_int   c_N_abt   = (cl_int) ne01; // B rows (weight features)
+        const cl_int   c_a_ne_2  = (cl_int) ne12;
+        const cl_int   c_a_ne_3  = (cl_int) ne13;
+        const cl_int   c_b_ne_2  = (cl_int) ne02;
+        const cl_int   c_b_ne_3  = (cl_int) ne03;
+
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &a_act_mem));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &a_act_off));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &b_w_mem));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &b_w_off));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &d_mem));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &d_off));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_K));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_M_abt));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_N_abt));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_a_ne_2));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_a_ne_3));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_b_ne_2));
+        PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_b_ne_3));
+    } else {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &a_mem));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &a_off));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &b_mem));
@@ -592,11 +761,12 @@ static void ggml_pzcl_mul_mat(const ggml_tensor * dst) {
         PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long), &db2));
         PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long), &db3));
     }
+    }
 
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nthreads));
 
     const size_t gws = ctx.global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+
 }
 
 static void ggml_pzcl_dup(const ggml_tensor * dst) {
@@ -617,7 +787,6 @@ static void ggml_pzcl_dup(const ggml_tensor * dst) {
     const cl_long sb3 = src0->nb[3];
 
     const cl_int c_ts = (cl_int) ggml_type_size(src0->type);
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     cl_kernel kernel = pzcl_ctx().k_dup_bytes();
 
@@ -635,7 +804,6 @@ static void ggml_pzcl_dup(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &sb2));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &sb3));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_ts));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = pzcl_ctx().global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(pzcl_ctx().queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
@@ -664,7 +832,6 @@ static void ggml_pzcl_binary(const ggml_tensor * dst, bool mul) {
     const cl_long bb0 = src1->nb[0], bb1 = src1->nb[1], bb2 = src1->nb[2], bb3 = src1->nb[3];
     const cl_long db0 = dst->nb[0],  db1 = dst->nb[1],  db2 = dst->nb[2],  db3 = dst->nb[3];
 
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     ggml_pzcl_device_context & ctx = pzcl_ctx();
     const bool f32 = src0->type == GGML_TYPE_F32;
@@ -698,10 +865,10 @@ static void ggml_pzcl_binary(const ggml_tensor * dst, bool mul) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db1));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db2));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db3));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = ctx.global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+
 }
 
 static void ggml_pzcl_rms_norm(const ggml_tensor * dst) {
@@ -709,8 +876,10 @@ static void ggml_pzcl_rms_norm(const ggml_tensor * dst) {
 
     const cl_mem   x_mem = pzcl_tensor_mem(src0);
     const cl_mem   y_mem = pzcl_tensor_mem(dst);
+    const cl_mem   w_mem = pzcl_ctx().rms_scratch();
     const cl_ulong x_off = (cl_ulong) pzcl_tensor_offset(src0);
     const cl_ulong y_off = (cl_ulong) pzcl_tensor_offset(dst);
+    const cl_ulong w_off = 0;
 
     const cl_long ne0 = src0->ne[0];
     const cl_long ne1 = src0->ne[1];
@@ -720,7 +889,6 @@ static void ggml_pzcl_rms_norm(const ggml_tensor * dst) {
     const cl_long yb1 = dst->nb[1],  yb2 = dst->nb[2],  yb3 = dst->nb[3];
 
     const float eps = ggml_get_op_params_f32(dst, 0);
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     cl_kernel kernel = pzcl_ctx().k_rms_norm_f32();
 
@@ -729,6 +897,8 @@ static void ggml_pzcl_rms_norm(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &x_off));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &y_mem));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &y_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &w_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &w_off));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ne0));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ne1));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ne2));
@@ -740,7 +910,6 @@ static void ggml_pzcl_rms_norm(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &yb2));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &yb3));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(float),    &eps));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = pzcl_ctx().global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(pzcl_ctx().queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
@@ -770,7 +939,7 @@ static void ggml_pzcl_rope(const ggml_tensor * dst) {
     const cl_float c_freq_b   = ggml_get_op_params_f32(dst, 5);
     const cl_float c_freq_s   = ggml_get_op_params_f32(dst, 6);
     const cl_float c_attn_f   = ggml_get_op_params_f32(dst, 8);
-    const cl_int   c_nt       = (cl_int) pzcl_ctx().global_work_size;
+    const cl_float c_theta_s  = (cl_float) std::pow(c_freq_b, -2.0f / (float) c_n_dims);
 
     cl_kernel kernel = src0->type == GGML_TYPE_F32 ? pzcl_ctx().k_rope_f32() : pzcl_ctx().k_rope_f16();
 
@@ -794,10 +963,9 @@ static void ggml_pzcl_rope(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &pb0));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_n_dims));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_mode));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_freq_b));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_theta_s));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_freq_s));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_attn_f));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = pzcl_ctx().global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(pzcl_ctx().queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
@@ -822,7 +990,6 @@ static void ggml_pzcl_glu(const ggml_tensor * dst) {
     const cl_long ub1 = up->nb[1],   ub2 = up->nb[2],   ub3 = up->nb[3];
     const cl_long db1 = dst->nb[1],  db2 = dst->nb[2],  db3 = dst->nb[3];
 
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     cl_kernel kernel = dst->type == GGML_TYPE_F32 ? pzcl_ctx().k_swiglu_split_f32()
                                                   : pzcl_ctx().k_swiglu_split_f16();
@@ -847,7 +1014,6 @@ static void ggml_pzcl_glu(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db1));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db2));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db3));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = pzcl_ctx().global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(pzcl_ctx().queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
@@ -871,7 +1037,6 @@ static void ggml_pzcl_get_rows(const ggml_tensor * dst) {
     const cl_long sb1 = src0->nb[1], sb2 = src0->nb[2], sb3 = src0->nb[3];
     const cl_long ib0 = src1->nb[0], ib1 = src1->nb[1], ib2 = src1->nb[2];
 
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     ggml_pzcl_device_context & ctx = pzcl_ctx();
     cl_kernel kernel = src0->type == GGML_TYPE_F16 ? ctx.k_get_rows_f16() : ctx.k_get_rows_u32();
@@ -893,10 +1058,10 @@ static void ggml_pzcl_get_rows(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ib0));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ib1));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &ib2));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = ctx.global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+
 }
 
 static void ggml_pzcl_set_rows(const ggml_tensor * dst) {
@@ -919,7 +1084,6 @@ static void ggml_pzcl_set_rows(const ggml_tensor * dst) {
     const cl_long ib0 = src1->nb[0], ib1 = src1->nb[1], ib2 = src1->nb[2];
     const cl_long db1 = dst->nb[1],  db2 = dst->nb[2],  db3 = dst->nb[3];
 
-    const cl_int c_nt = (cl_int) pzcl_ctx().global_work_size;
 
     ggml_pzcl_device_context & ctx = pzcl_ctx();
     const bool conv = src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16;
@@ -957,10 +1121,10 @@ static void ggml_pzcl_set_rows(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db1));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db2));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &db3));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = ctx.global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+
 }
 
 static void ggml_pzcl_soft_max(const ggml_tensor * dst) {
@@ -990,7 +1154,6 @@ static void ggml_pzcl_soft_max(const ggml_tensor * dst) {
     const cl_float c_max_bias = ggml_get_op_params_f32(dst, 1);
     const cl_int   c_has_mask = mask != nullptr ? 1 : 0;
     const cl_int   c_mask_f16 = mask != nullptr && mask->type == GGML_TYPE_F16 ? 1 : 0;
-    const cl_int   c_nt       = (cl_int) pzcl_ctx().global_work_size;
 
     cl_kernel kernel = pzcl_ctx().k_soft_max_f32();
 
@@ -1020,10 +1183,217 @@ static void ggml_pzcl_soft_max(const ggml_tensor * dst) {
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_max_bias));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_has_mask));
     PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_mask_f16));
-    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_int),   &c_nt));
 
     const size_t gws = pzcl_ctx().global_work_size;
     PZCL_CHECK(clEnqueueNDRangeKernel(pzcl_ctx().queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+}
+
+static void ggml_pzcl_flash_decode_ext(const ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    ggml_pzcl_device_context & ctx = pzcl_ctx();
+
+    const cl_mem   q_mem = pzcl_tensor_mem(q);
+    const cl_ulong q_off = (cl_ulong) pzcl_tensor_offset(q);
+    const cl_mem   k_mem = pzcl_tensor_mem(k);
+    const cl_ulong k_off = (cl_ulong) pzcl_tensor_offset(k);
+    const cl_mem   v_mem = pzcl_tensor_mem(v);
+    const cl_ulong v_off = (cl_ulong) pzcl_tensor_offset(v);
+    const cl_mem   o_mem = pzcl_tensor_mem(dst);
+    const cl_ulong o_off = (cl_ulong) pzcl_tensor_offset(dst);
+
+    const cl_mem   m_mem = mask  != nullptr ? pzcl_tensor_mem(mask)  : o_mem;
+    const cl_ulong m_off = mask  != nullptr ? (cl_ulong) pzcl_tensor_offset(mask)  : (cl_ulong) 0;
+    const cl_mem   s_mem = sinks != nullptr ? pzcl_tensor_mem(sinks) : o_mem;
+    const cl_ulong s_off = sinks != nullptr ? (cl_ulong) pzcl_tensor_offset(sinks) : (cl_ulong) ~0ULL;
+
+    const cl_long c_B    = (cl_long) q->ne[3];
+    const cl_long c_H    = (cl_long) q->ne[2];
+    const cl_long c_KV_H = (cl_long) k->ne[2];
+    const cl_long c_nkv  = (cl_long) k->ne[1];
+
+    const cl_long qb2 = (cl_long) q->nb[2], qb3 = (cl_long) q->nb[3];
+    const cl_long kb1 = (cl_long) k->nb[1], kb2 = (cl_long) k->nb[2], kb3 = (cl_long) k->nb[3];
+    const cl_long vb1 = (cl_long) v->nb[1], vb2 = (cl_long) v->nb[2], vb3 = (cl_long) v->nb[3];
+
+    const cl_long mb1 = mask != nullptr ? (cl_long) mask->nb[1] : 0;
+    const cl_long mb2 = mask != nullptr ? (cl_long) mask->nb[2] : 0;
+    const cl_long mb3 = mask != nullptr ? (cl_long) mask->nb[3] : 0;
+    const cl_long m_ne2 = mask != nullptr ? (cl_long) mask->ne[2] : 1;
+    const cl_long m_ne3 = mask != nullptr ? (cl_long) mask->ne[3] : 1;
+
+    const float sm_scale = ggml_get_op_params_f32(dst, 0);
+    const float max_bias = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n_head_log2 = (int64_t) 1 << (int64_t) floor(log2((double) q->ne[2]));
+    const float   log2_m0 = -max_bias / (float) n_head_log2;
+    const float   log2_m1 = -(max_bias / 2.0f) / (float) n_head_log2;
+
+    const int64_t ncity = ctx.pe_count / 16;
+    const size_t ws_bytes = (size_t) ncity * 66624;
+    const cl_mem ws_mem = pzcl_fa_scratch(ctx, ws_bytes);
+
+    const cl_float c_scale  = sm_scale;
+    const cl_float c_lm0    = log2_m0;
+    const cl_float c_lm1    = log2_m1;
+
+    cl_kernel kernel = ctx.k_flash_decode();
+
+    cl_uint i = 0;
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &q_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &q_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &k_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &k_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &v_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &v_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &o_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &o_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &m_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &s_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &s_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &ws_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_B));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_H));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_KV_H));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_nkv));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &qb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &qb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &m_ne2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &m_ne3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_scale));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_lm0));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_lm1));
+
+    const size_t gws = ctx.global_work_size;
+    PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
+}
+
+static void ggml_pzcl_flash_attn_ext(const ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    ggml_pzcl_device_context & ctx = pzcl_ctx();
+
+    static const bool decode_disabled = [] {
+        const char * e = std::getenv("GGML_PZCL_FA_DECODE");
+        return e != nullptr && std::strcmp(e, "0") == 0;
+    } ();
+    if (q->ne[1] == 1 && ctx.fa_decode_available && !decode_disabled) {
+        ggml_pzcl_flash_decode_ext(dst);
+        return;
+    }
+
+    const cl_mem   q_mem = pzcl_tensor_mem(q);
+    const cl_ulong q_off = (cl_ulong) pzcl_tensor_offset(q);
+    const cl_mem   k_mem = pzcl_tensor_mem(k);
+    const cl_ulong k_off = (cl_ulong) pzcl_tensor_offset(k);
+    const cl_mem   v_mem = pzcl_tensor_mem(v);
+    const cl_ulong v_off = (cl_ulong) pzcl_tensor_offset(v);
+    const cl_mem   o_mem = pzcl_tensor_mem(dst);
+    const cl_ulong o_off = (cl_ulong) pzcl_tensor_offset(dst);
+
+    const cl_mem   m_mem = mask  != nullptr ? pzcl_tensor_mem(mask)  : o_mem;
+    const cl_ulong m_off = mask  != nullptr ? (cl_ulong) pzcl_tensor_offset(mask)  : (cl_ulong) 0;
+    const cl_mem   s_mem = sinks != nullptr ? pzcl_tensor_mem(sinks) : o_mem;
+    const cl_ulong s_off = sinks != nullptr ? (cl_ulong) pzcl_tensor_offset(sinks) : (cl_ulong) ~0ULL;
+
+    const cl_long c_B    = (cl_long) q->ne[3];
+    const cl_long c_H    = (cl_long) q->ne[2];
+    const cl_long c_KV_H = (cl_long) k->ne[2];
+    const cl_long c_nkv  = (cl_long) k->ne[1];
+    const cl_long c_nq   = (cl_long) q->ne[1];
+
+    const cl_long qb1 = (cl_long) q->nb[1], qb2 = (cl_long) q->nb[2], qb3 = (cl_long) q->nb[3];
+    const cl_long kb1 = (cl_long) k->nb[1], kb2 = (cl_long) k->nb[2], kb3 = (cl_long) k->nb[3];
+    const cl_long vb1 = (cl_long) v->nb[1], vb2 = (cl_long) v->nb[2], vb3 = (cl_long) v->nb[3];
+
+    const cl_long mb1 = mask != nullptr ? (cl_long) mask->nb[1] : 0;
+    const cl_long mb2 = mask != nullptr ? (cl_long) mask->nb[2] : 0;
+    const cl_long mb3 = mask != nullptr ? (cl_long) mask->nb[3] : 0;
+    const cl_long m_ne2 = mask != nullptr ? (cl_long) mask->ne[2] : 1;
+    const cl_long m_ne3 = mask != nullptr ? (cl_long) mask->ne[3] : 1;
+
+    const float sm_scale = ggml_get_op_params_f32(dst, 0);
+    const float max_bias = ggml_get_op_params_f32(dst, 1);
+
+    // ALiBi: m0 = 2^(-max_bias/nhl2), m1 = 2^(-(max_bias/2)/nhl2); pass log2 values to avoid pow() on device
+    const int64_t n_head_log2 = (int64_t) 1 << (int64_t) floor(log2((double) q->ne[2]));
+    const float   log2_m0 = -max_bias / (float) n_head_log2;
+    const float   log2_m1 = -(max_bias / 2.0f) / (float) n_head_log2;
+
+    // workspace layout must match the kernel
+    const int64_t ncity   = ctx.pe_count / 16;
+    const int64_t n_kt    = (k->ne[1] + 63) / 64;
+
+    const size_t city_bytes = (size_t) ncity * 32896;
+    const size_t kt_off     = (city_bytes + 63) & ~(size_t) 63;
+    const size_t kt_bytes   = (size_t) q->ne[3] * (size_t) k->ne[2] * 128 * (size_t) n_kt * 64 * sizeof(uint16_t);
+    const size_t ws_bytes   = kt_off + kt_bytes;
+
+    const cl_mem   ws_mem = pzcl_fa_scratch(ctx, ws_bytes);
+
+    const cl_float c_scale  = sm_scale;
+    const cl_float c_lm0    = log2_m0;
+    const cl_float c_lm1    = log2_m1;
+
+    cl_kernel kernel = ctx.k_flash_attn();
+
+    cl_uint i = 0;
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &q_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &q_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &k_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &k_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &v_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &v_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &o_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &o_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &m_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &m_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &s_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_ulong), &s_off));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_mem),   &ws_mem));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_B));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_H));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_KV_H));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_nkv));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &c_nq));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &qb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &qb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &qb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &kb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &vb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb1));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &mb3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &m_ne2));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_long),  &m_ne3));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_scale));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_lm0));
+    PZCL_CHECK(clSetKernelArg(kernel, i++, sizeof(cl_float), &c_lm1));
+
+    const size_t gws = ctx.global_work_size;
+    PZCL_CHECK(clEnqueueNDRangeKernel(ctx.queue(), kernel, 1, nullptr, &gws, nullptr, 0, nullptr, nullptr));
 }
 
 static enum ggml_status ggml_backend_pzcl_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -1069,6 +1439,9 @@ static enum ggml_status ggml_backend_pzcl_graph_compute(ggml_backend_t backend, 
                 break;
             case GGML_OP_SET_ROWS:
                 ggml_pzcl_set_rows(node);
+                break;
+            case GGML_OP_FLASH_ATTN_EXT:
+                ggml_pzcl_flash_attn_ext(node);
                 break;
             case GGML_OP_NONE:
             case GGML_OP_RESHAPE:
@@ -1485,6 +1858,37 @@ static bool ggml_backend_pzcl_device_supports_op(ggml_backend_dev_t dev, const s
             return true;
         }
 
+        case GGML_OP_FLASH_ATTN_EXT: {
+            // fa kernel only supports head_dim 128, q f32, k/v f16, f16 mask
+            if (!pzcl_ctx().fa_available) return false;
+            if (op->src[5] != nullptr) return false;          // kv_rows is not supported
+            const ggml_tensor * q     = op->src[0];
+            const ggml_tensor * k     = op->src[1];
+            const ggml_tensor * v     = op->src[2];
+            const ggml_tensor * mask  = op->src[3];
+            const ggml_tensor * sinks = op->src[4];
+            if (q->type != GGML_TYPE_F32) return false;
+            if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) return false;
+            if (q->ne[0] != 128 || v->ne[0] != 128) return false;
+            if (q->ne[1] <= 0 || k->ne[1] <= 0) return false;
+            if (q->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
+            if (k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t)) return false;
+            if (q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0) return false;
+            if (q->ne[3] != k->ne[3] || q->ne[3] != v->ne[3]) return false;
+            if (ggml_get_op_params_f32(op, 2) != 0.0f) return false;   // logit_softcap is not supported
+            if (mask != nullptr) {
+                if (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask)) return false;
+                if (mask->ne[0] < k->ne[1]) return false;
+                if (mask->ne[1] != q->ne[1]) return false;
+                if (q->ne[2] % mask->ne[2] != 0 || q->ne[3] % mask->ne[3] != 0) return false;
+            }
+            if (sinks != nullptr) {
+                if (sinks->type != GGML_TYPE_F32) return false;
+                if (sinks->ne[0] != q->ne[2] || sinks->nb[0] != sizeof(float)) return false;
+            }
+            if (pzcl_ctx().pe_count % 16 != 0) return false;
+            return true;
+        }
         case GGML_OP_DUP:
         case GGML_OP_CONT: {
             const struct ggml_tensor * src0 = op->src[0];

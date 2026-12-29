@@ -1,37 +1,431 @@
 #include "pzc_common.h"
 
-// rotary position embedding, one work item per row
-// mode 0: NORMAL (pairs 2j, 2j+1), mode 2: NEOX (pairs j, j+n_dims/2)
-template <typename T>
-static inline void pz_rope_impl(const T   * X,   ulong x_off,
-                                const int * POS, ulong pos_off,
-                                T         * Y,   ulong y_off,
-                                long ne0, long ne1, long ne2, long ne3,
-                                long xb1, long xb2, long xb3,
-                                long yb1, long yb2, long yb3,
-                                long pb0,
-                                int n_dims, int mode,
-                                float freq_base, float freq_scale, float attn_factor,
-                                int nthreads)
+// fast sin/cos with double Cody-Waite range reduction and degree-9/8 float polynomials
+__attribute__((always_inline))
+static inline void pz_sincos_fast(float x, float * cv, float * sv)
+{
+    const float inv_pio2 = 0.63661977236758134308f;
+    const float magic = 12582912.0f;
+    const float qf = (x * inv_pio2 + magic) - magic;
+    const double rd = (double) x - (double) qf * 1.57079632679489661923;
+    const float r = (float) rd;
+    const int qi = (int) qf;
+    const float r2 = r * r;
+
+    const float sp = r * (1.0f + r2 * (-1.6666667163e-01f + r2 * (8.3333337680e-03f +
+                       r2 * (-1.9841270114e-04f + r2 * 2.7557318845e-06f))));
+    const float cp = 1.0f + r2 * (-0.5f + r2 * (4.1666667908e-02f +
+                       r2 * (-1.3888889225e-03f + r2 * 2.4801587642e-05f)));
+
+    float svv = (qi & 1) ? cp : sp;
+    float cvv = (qi & 1) ? sp : cp;
+    if (qi & 2) {
+        svv = -svv;
+    }
+    if (((qi >> 1) ^ qi) & 1) {
+        cvv = -cvv;
+    }
+    *cv = cvv;
+    *sv = svv;
+}
+
+// Fast sin/cos on one float4 using Cody-Waite reduction and degree-9/8 polynomials.
+__attribute__((always_inline))
+static inline void pz_sincos_fast4(float4 x, float4 * cv, float4 * sv)
+{
+    const float4 magic = (float4) 12582912.0f;
+    const float4 qf = x * (float4) 0.63661977236758134308f + magic - magic;
+
+    float4 r = x - qf * (float4) 1.5703125f;
+    r = r - qf * (float4) 0.000484466552734375f;
+    r = r - qf * (float4) (-6.407499313354492e-07f);
+    r = r - qf * (float4) 9.89530235528946e-10f;
+    r = r - qf * (float4) 2.5579538487363607e-12f;
+    r = r - qf * (float4) 5.329070518200751e-15f;
+    const float4 r2 = r * r;
+
+    float4 sp = (float4) 2.7557318845e-06f;
+    sp = sp * r2 + (float4) (-1.9841270114e-04f);
+    sp = sp * r2 + (float4) 8.3333337680e-03f;
+    sp = sp * r2 + (float4) (-1.6666667163e-01f);
+    sp = sp * r2 + (float4) 1.0f;
+    sp = sp * r;
+
+    float4 cp = (float4) 2.4801587642e-05f;
+    cp = cp * r2 + (float4) (-1.3888889225e-03f);
+    cp = cp * r2 + (float4) 4.1666667908e-02f;
+    cp = cp * r2 + (float4) (-0.5f);
+    cp = cp * r2 + (float4) 1.0f;
+
+    const int4 qi = __builtin_convertvector(qf, int4);
+    const int4 one = (int4) 1;
+    const int4 b0 = qi & one;
+    const int4 b1 = (qi >> one) & one;
+    const int4 bx = b0 ^ b1;
+    const float4 f0 = __builtin_convertvector(b0, float4);
+    const float4 f1 = __builtin_convertvector(b1, float4);
+    const float4 fx = __builtin_convertvector(bx, float4);
+
+    float4 s = sp + f0 * (cp - sp);
+    float4 c = cp + f0 * (sp - cp);
+    s = s * ((float4) 1.0f - (float4) 2.0f * f1);
+    c = c * ((float4) 1.0f - (float4) 2.0f * fx);
+    *cv = c;
+    *sv = s;
+}
+
+// 128 B-aligned row/stride fast path: work item = (token, head group, j chunk).
+// For hs > 1 the chunk cos/sin values are cached in per-thread LM, then heads
+// are processed one by one (sequential row access, trig reused).
+static inline void pz_rope_f32_fast(
+    const char * x, const char * p, char * y,
+    long ne1, long ne2, long ne3,
+    long xb1, long xb2, long xb3,
+    long yb1, long yb2, long yb3,
+    long pb0, int n_dims, int mode,
+    float theta_scale, float freq_scale, float attn_factor,
+    int cj, int nc)
+{
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long half_dims = n_dims / 2;
+    const long T = ne2 * ne3;
+
+    int hs = 1;
+    if (T * ne1 * (long) nc >= nt) {
+        while (hs * 2 <= ne1) {
+            const long hg2 = (ne1 + (long) (2 * hs) - 1) / (long) (2 * hs);
+            if (T * hg2 * (long) nc >= nt) {
+                hs *= 2;
+            } else {
+                break;
+            }
+        }
+    }
+    const int hg = (int) ((ne1 + hs - 1) / hs);
+    const long items = T * (long) hg * (long) nc;
+    const int tid = get_tid();
+    float * const lm = (float *) (((uintptr_t) get_local_mem_addr() + 63ul) & ~(uintptr_t) 63ul);
+    float * const lcos = lm + tid * (2 * cj);
+    float * const lsin = lcos + cj;
+    const float4 af4 = (float4) attn_factor;
+
+    for (long it = gid; it < items; it += nt) {
+        const int c = (int) (it % nc);
+        const long rest = it / nc;
+        const int g = (int) (rest % hg);
+        const long t = rest / hg;
+        const long i2 = t % ne2;
+        const long i3 = t / ne2;
+        const long i1b = (long) g * hs;
+        long i1e = i1b + hs;
+        if (i1e > ne1) {
+            i1e = ne1;
+        }
+
+        const long pos = (long) *(const int *) (p + i2 * pb0);
+        const long j0 = (long) c * cj;
+        int jlen = (int) (half_dims - j0);
+        if (jlen > cj) {
+            jlen = cj;
+        }
+
+        const char * xbase = x + i1b * xb1 + i2 * xb2 + i3 * xb3;
+        char       * ybase = y + i1b * yb1 + i2 * yb2 + i3 * yb3;
+
+        float theta = (float) pos;
+        for (long k = 0; k < j0; ++k) {
+            theta *= theta_scale;
+        }
+
+        for (int jj = 0; jj < jlen; ++jj) {
+            lcos[jj] = freq_scale * theta;
+            theta *= theta_scale;
+        }
+        int jv = 0;
+        for (; jv + 4 <= jlen; jv += 4) {
+            float4 cv, sv;
+            pz_sincos_fast4(*(const float4 *) (lcos + jv), &cv, &sv);
+            *(float4 *) (lcos + jv) = cv * af4;
+            *(float4 *) (lsin + jv) = sv * af4;
+        }
+        for (; jv < jlen; ++jv) {
+            float cv, sv;
+            pz_sincos_fast(lcos[jv], &cv, &sv);
+            lcos[jv] = cv * attn_factor;
+            lsin[jv] = sv * attn_factor;
+        }
+
+        const char * xh = xbase;
+        char       * yh = ybase;
+        if (mode == 2) {
+            for (long i1 = i1b; i1 < i1e; ++i1) {
+                const float * xp = (const float *) xh;
+                float       * yp = (float *)       yh;
+                int jj = 0;
+                for (; jj + 4 <= jlen; jj += 4) {
+                    const long j = j0 + jj;
+                    const float4 x0 = *(const float4 *) (xp + j);
+                    const float4 x1 = *(const float4 *) (xp + j + half_dims);
+                    const float4 cv = *(const float4 *) (lcos + jj);
+                    const float4 sv = *(const float4 *) (lsin + jj);
+                    *(float4 *) (yp + j)             = x0 * cv - x1 * sv;
+                    *(float4 *) (yp + j + half_dims) = x0 * sv + x1 * cv;
+                }
+                for (; jj < jlen; ++jj) {
+                    const long j = j0 + jj;
+                    const float cv = lcos[jj];
+                    const float sv = lsin[jj];
+                    const float x0 = xp[j];
+                    const float x1 = xp[j + half_dims];
+                    yp[j]             = x0 * cv - x1 * sv;
+                    yp[j + half_dims] = x0 * sv + x1 * cv;
+                }
+                xh += xb1;
+                yh += yb1;
+            }
+        } else {
+            for (long i1 = i1b; i1 < i1e; ++i1) {
+                const float * xp = (const float *) xh;
+                float       * yp = (float *)       yh;
+                int jj = 0;
+                for (; jj + 4 <= jlen; jj += 4) {
+                    const long e = 2 * (j0 + jj);
+                    const float4 a = *(const float4 *) (xp + e);
+                    const float4 b = *(const float4 *) (xp + e + 4);
+                    const float4 xe = __builtin_shufflevector(a, b, 0, 2, 4, 6);
+                    const float4 xo = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+                    const float4 cv = *(const float4 *) (lcos + jj);
+                    const float4 sv = *(const float4 *) (lsin + jj);
+                    const float4 ye = xe * cv - xo * sv;
+                    const float4 yo = xe * sv + xo * cv;
+                    const float4 r0 = __builtin_shufflevector(ye, yo, 0, 4, 1, 5);
+                    const float4 r1 = __builtin_shufflevector(ye, yo, 2, 6, 3, 7);
+                    *(float4 *) (yp + e)     = r0;
+                    *(float4 *) (yp + e + 4) = r1;
+                }
+                for (; jj < jlen; ++jj) {
+                    const long j = j0 + jj;
+                    const float cv = lcos[jj];
+                    const float sv = lsin[jj];
+                    const float x0 = xp[2 * j];
+                    const float x1 = xp[2 * j + 1];
+                    yp[2 * j]     = x0 * cv - x1 * sv;
+                    yp[2 * j + 1] = x0 * sv + x1 * cv;
+                }
+                xh += xb1;
+                yh += yb1;
+            }
+        }
+    }
+}
+
+static inline void pz_rope_f16_fast(
+    const char * x, const char * p, char * y,
+    long ne1, long ne2, long ne3,
+    long xb1, long xb2, long xb3,
+    long yb1, long yb2, long yb3,
+    long pb0, int n_dims, int mode,
+    float theta_scale, float freq_scale, float attn_factor,
+    int cj, int nc)
+{
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long half_dims = n_dims / 2;
+    const long T = ne2 * ne3;
+
+    int hs = 1;
+    if (T * ne1 * (long) nc >= nt) {
+        while (hs * 2 <= ne1) {
+            const long hg2 = (ne1 + (long) (2 * hs) - 1) / (long) (2 * hs);
+            if (T * hg2 * (long) nc >= nt) {
+                hs *= 2;
+            } else {
+                break;
+            }
+        }
+    }
+    const int hg = (int) ((ne1 + hs - 1) / hs);
+    const long items = T * (long) hg * (long) nc;
+    const int tid = get_tid();
+    float * const lm = (float *) (((uintptr_t) get_local_mem_addr() + 63ul) & ~(uintptr_t) 63ul);
+    float * const lcos = lm + tid * (2 * cj);
+    float * const lsin = lcos + cj;
+    const float4 af4 = (float4) attn_factor;
+
+    for (long it = gid; it < items; it += nt) {
+        const int c = (int) (it % nc);
+        const long rest = it / nc;
+        const int g = (int) (rest % hg);
+        const long t = rest / hg;
+        const long i2 = t % ne2;
+        const long i3 = t / ne2;
+        const long i1b = (long) g * hs;
+        long i1e = i1b + hs;
+        if (i1e > ne1) {
+            i1e = ne1;
+        }
+
+        const long pos = (long) *(const int *) (p + i2 * pb0);
+        const long j0 = (long) c * cj;
+        int jlen = (int) (half_dims - j0);
+        if (jlen > cj) {
+            jlen = cj;
+        }
+
+        const char * xbase = x + i1b * xb1 + i2 * xb2 + i3 * xb3;
+        char       * ybase = y + i1b * yb1 + i2 * yb2 + i3 * yb3;
+
+        float theta = (float) pos;
+        for (long k = 0; k < j0; ++k) {
+            theta *= theta_scale;
+        }
+
+        for (int jj = 0; jj < jlen; ++jj) {
+            lcos[jj] = freq_scale * theta;
+            theta *= theta_scale;
+        }
+        int jv = 0;
+        for (; jv + 4 <= jlen; jv += 4) {
+            float4 cv, sv;
+            pz_sincos_fast4(*(const float4 *) (lcos + jv), &cv, &sv);
+            *(float4 *) (lcos + jv) = cv * af4;
+            *(float4 *) (lsin + jv) = sv * af4;
+        }
+        for (; jv < jlen; ++jv) {
+            float cv, sv;
+            pz_sincos_fast(lcos[jv], &cv, &sv);
+            lcos[jv] = cv * attn_factor;
+            lsin[jv] = sv * attn_factor;
+        }
+
+        const char * xh = xbase;
+        char       * yh = ybase;
+        if (mode == 2) {
+            for (long i1 = i1b; i1 < i1e; ++i1) {
+                const half * xp = (const half *) xh;
+                half       * yp = (half *)       yh;
+                int jj = 0;
+                for (; jj + 4 <= jlen; jj += 4) {
+                    const long j = j0 + jj;
+                    const float4 x0 = pz_h2f4(*(const half4 *) (xp + j));
+                    const float4 x1 = pz_h2f4(*(const half4 *) (xp + j + half_dims));
+                    const float4 cv = *(const float4 *) (lcos + jj);
+                    const float4 sv = *(const float4 *) (lsin + jj);
+                    *(half4 *) (yp + j)             = pz_f2h4(x0 * cv - x1 * sv);
+                    *(half4 *) (yp + j + half_dims) = pz_f2h4(x0 * sv + x1 * cv);
+                }
+                for (; jj < jlen; ++jj) {
+                    const long j = j0 + jj;
+                    const float cv = lcos[jj];
+                    const float sv = lsin[jj];
+                    const float x0 = (float) xp[j];
+                    const float x1 = (float) xp[j + half_dims];
+                    yp[j]             = (half) (x0 * cv - x1 * sv);
+                    yp[j + half_dims] = (half) (x0 * sv + x1 * cv);
+                }
+                xh += xb1;
+                yh += yb1;
+            }
+        } else {
+            for (long i1 = i1b; i1 < i1e; ++i1) {
+                const half * xp = (const half *) xh;
+                half       * yp = (half *)       yh;
+                int jj = 0;
+                for (; jj + 4 <= jlen; jj += 4) {
+                    const long e = 2 * (j0 + jj);
+                    const float4 a = pz_h2f4(*(const half4 *) (xp + e));
+                    const float4 b = pz_h2f4(*(const half4 *) (xp + e + 4));
+                    const float4 xe = __builtin_shufflevector(a, b, 0, 2, 4, 6);
+                    const float4 xo = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+                    const float4 cv = *(const float4 *) (lcos + jj);
+                    const float4 sv = *(const float4 *) (lsin + jj);
+                    const float4 ye = xe * cv - xo * sv;
+                    const float4 yo = xe * sv + xo * cv;
+                    const float4 r0 = __builtin_shufflevector(ye, yo, 0, 4, 1, 5);
+                    const float4 r1 = __builtin_shufflevector(ye, yo, 2, 6, 3, 7);
+                    *(half4 *) (yp + e)     = pz_f2h4(r0);
+                    *(half4 *) (yp + e + 4) = pz_f2h4(r1);
+                }
+                for (; jj < jlen; ++jj) {
+                    const long j = j0 + jj;
+                    const float cv = lcos[jj];
+                    const float sv = lsin[jj];
+                    const float x0 = (float) xp[2 * j];
+                    const float x1 = (float) xp[2 * j + 1];
+                    yp[2 * j]     = (half) (x0 * cv - x1 * sv);
+                    yp[2 * j + 1] = (half) (x0 * sv + x1 * cv);
+                }
+                xh += xb1;
+                yh += yb1;
+            }
+        }
+    }
+}
+
+// pzc_rope_f32: rotary position embedding on f32 tensors.
+//   X, Y: shape [ne0, ne1, ne2, ne3] with byte strides xb*/yb* and byte offsets
+//   x_off/y_off; POS: i32 position per token (ne2) with byte stride pb0;
+//   n_dims: rotated dims (the remaining ne0 - n_dims are copied); mode 2 =
+//   split-half (NeoX: j and j + n_dims/2), otherwise interleaved pairs (2j, 2j+1);
+//   theta_scale, freq_scale, attn_factor build angle = freq_scale * pos *
+//   theta_scale^j and scale cos/sin. Fast path when n_dims == ne0 and buffers
+//   and strides are 128 B aligned; otherwise one row per work item.
+void pzc_rope_f32(const float * X, ulong x_off,
+                  const int   * POS, ulong pos_off,
+                  float       * Y, ulong y_off,
+                  long ne0, long ne1, long ne2, long ne3,
+                  long xb1, long xb2, long xb3,
+                  long yb1, long yb2, long yb3,
+                  long pb0,
+                  int n_dims, int mode,
+                  float theta_scale, float freq_scale, float attn_factor)
 {
     const char * x = (const char *) X + x_off;
     const char * p = (const char *) POS + pos_off;
     char       * y = (char *)       Y + y_off;
 
-    const long gid = pz_gid();
-    const long rows = ne1 * ne2 * ne3;
-    const float theta_scale = pow(freq_base, -2.0f / (float) n_dims);
+    const int n = (int) ne0;
     const long half_dims = n_dims / 2;
+    const int aligned128 =
+        (((uintptr_t) x) & 127ul) == 0ul && (((uintptr_t) y) & 127ul) == 0ul &&
+        (xb1 & 127) == 0 && (xb2 & 127) == 0 && (xb3 & 127) == 0 &&
+        (yb1 & 127) == 0 && (yb2 & 127) == 0 && (yb3 & 127) == 0;
 
-    for (long r = gid; r < rows; r += nthreads) {
+    int cj = 0;
+    int nc = 0;
+    if (mode == 2) {
+        if ((half_dims & 31) == 0 && half_dims > 0) {
+            cj = 32;
+            nc = (int) (half_dims / 32);
+        } else {
+            cj = (int) half_dims;
+            nc = 1;
+        }
+    } else {
+        cj = 16;
+        nc = (int) ((half_dims + 15) / 16);
+    }
+
+    if (n_dims == n && aligned128 && cj > 0 && (mode != 2 || (half_dims & 3) == 0)) {
+        pz_rope_f32_fast(x, p, y, ne1, ne2, ne3, xb1, xb2, xb3, yb1, yb2, yb3,
+                         pb0, n_dims, mode, theta_scale, freq_scale, attn_factor, cj, nc);
+        flush();
+        return;
+    }
+
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+
+    for (long r = gid; r < rows; r += nt) {
         long i1 = r % ne1; long t = r / ne1;
         long i2 = t % ne2; long i3 = t / ne2;
 
-        const T * xr = (const T *) (x + i1*xb1 + i2*xb2 + i3*xb3);
-        T       * yr = (T *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+        const float * xp = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+        float       * yp = (float *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
 
         const long pos = (long) *(const int *) (p + i2*pb0);
-
         float theta = (float) pos;
 
         if (mode == 2) {
@@ -39,10 +433,10 @@ static inline void pz_rope_impl(const T   * X,   ulong x_off,
                 const float ang = freq_scale * theta;
                 const float c = cos(ang) * attn_factor;
                 const float s = sin(ang) * attn_factor;
-                const float x0 = (float) xr[j];
-                const float x1 = (float) xr[j + half_dims];
-                yr[j]        = (T) (x0*c - x1*s);
-                yr[j + half_dims] = (T) (x0*s + x1*c);
+                const float x0 = xp[j];
+                const float x1 = xp[j + half_dims];
+                yp[j]            = x0*c - x1*s;
+                yp[j + half_dims] = x0*s + x1*c;
                 theta *= theta_scale;
             }
         } else {
@@ -50,31 +444,124 @@ static inline void pz_rope_impl(const T   * X,   ulong x_off,
                 const float ang = freq_scale * theta;
                 const float c = cos(ang) * attn_factor;
                 const float s = sin(ang) * attn_factor;
-                const float x0 = (float) xr[2*j];
-                const float x1 = (float) xr[2*j + 1];
-                yr[2*j]     = (T) (x0*c - x1*s);
-                yr[2*j + 1] = (T) (x0*s + x1*c);
+                const float x0 = xp[2*j];
+                const float x1 = xp[2*j + 1];
+                yp[2*j]     = x0*c - x1*s;
+                yp[2*j + 1] = x0*s + x1*c;
                 theta *= theta_scale;
             }
         }
 
-        for (long i0 = n_dims; i0 < ne0; ++i0) {
-            yr[i0] = xr[i0];
+        if (n_dims < n) {
+            int k = n_dims;
+            if (pz_al16(xp + k) && pz_al16(yp + k)) {
+                for (; k + 4 <= n; k += 4) {
+                    *(float4 *) (yp + k) = *(const float4 *) (xp + k);
+                }
+            }
+            for (; k < n; ++k) {
+                yp[k] = xp[k];
+            }
         }
     }
 
     flush();
 }
 
-#define PZ_ROPE_ARGS(T) \
-    const T * X, ulong x_off, const int * POS, ulong pos_off, T * Y, ulong y_off, \
-    long ne0, long ne1, long ne2, long ne3, \
-    long xb1, long xb2, long xb3, long yb1, long yb2, long yb3, long pb0, \
-    int n_dims, int mode, float freq_base, float freq_scale, float attn_factor, int nthreads
+// pzc_rope_f16: same as pzc_rope_f32 for f16 tensors (math in f32).
+void pzc_rope_f16(const half * X, ulong x_off,
+                  const int  * POS, ulong pos_off,
+                  half       * Y, ulong y_off,
+                  long ne0, long ne1, long ne2, long ne3,
+                  long xb1, long xb2, long xb3,
+                  long yb1, long yb2, long yb3,
+                  long pb0,
+                  int n_dims, int mode,
+                  float theta_scale, float freq_scale, float attn_factor)
+{
+    const char * x = (const char *) X + x_off;
+    const char * p = (const char *) POS + pos_off;
+    char       * y = (char *)       Y + y_off;
 
-#define PZ_ROPE_CALL(T) \
-    pz_rope_impl<T>(X, x_off, POS, pos_off, Y, y_off, ne0, ne1, ne2, ne3, \
-        xb1, xb2, xb3, yb1, yb2, yb3, pb0, n_dims, mode, freq_base, freq_scale, attn_factor, nthreads)
+    const int n = (int) ne0;
+    const long half_dims = n_dims / 2;
+    const int aligned128 =
+        (((uintptr_t) x) & 127ul) == 0ul && (((uintptr_t) y) & 127ul) == 0ul &&
+        (xb1 & 127) == 0 && (xb2 & 127) == 0 && (xb3 & 127) == 0 &&
+        (yb1 & 127) == 0 && (yb2 & 127) == 0 && (yb3 & 127) == 0;
 
-void pzc_rope_f32(PZ_ROPE_ARGS(float)) { PZ_ROPE_CALL(float); }
-void pzc_rope_f16(PZ_ROPE_ARGS(half))  { PZ_ROPE_CALL(half);  }
+    int cj = 0;
+    int nc = 0;
+    if (mode == 2) {
+        if ((half_dims & 63) == 0 && half_dims > 0) {
+            cj = 64;
+            nc = (int) (half_dims / 64);
+        } else {
+            cj = (int) half_dims;
+            nc = 1;
+        }
+    } else {
+        cj = 32;
+        nc = (int) ((half_dims + 31) / 32);
+    }
+
+    if (n_dims == n && aligned128 && cj > 0 && (mode != 2 || (half_dims & 3) == 0)) {
+        pz_rope_f16_fast(x, p, y, ne1, ne2, ne3, xb1, xb2, xb3, yb1, yb2, yb3,
+                         pb0, n_dims, mode, theta_scale, freq_scale, attn_factor, cj, nc);
+        flush();
+        return;
+    }
+
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+
+    for (long r = gid; r < rows; r += nt) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
+
+        const half * xp = (const half *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+        half       * yp = (half *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+
+        const long pos = (long) *(const int *) (p + i2*pb0);
+        float theta = (float) pos;
+
+        if (mode == 2) {
+            for (long j = 0; j < half_dims; ++j) {
+                const float ang = freq_scale * theta;
+                const float c = cos(ang) * attn_factor;
+                const float s = sin(ang) * attn_factor;
+                const float x0 = (float) xp[j];
+                const float x1 = (float) xp[j + half_dims];
+                yp[j]            = (half) (x0*c - x1*s);
+                yp[j + half_dims] = (half) (x0*s + x1*c);
+                theta *= theta_scale;
+            }
+        } else {
+            for (long j = 0; j < half_dims; ++j) {
+                const float ang = freq_scale * theta;
+                const float c = cos(ang) * attn_factor;
+                const float s = sin(ang) * attn_factor;
+                const float x0 = (float) xp[2*j];
+                const float x1 = (float) xp[2*j + 1];
+                yp[2*j]     = (half) (x0*c - x1*s);
+                yp[2*j + 1] = (half) (x0*s + x1*c);
+                theta *= theta_scale;
+            }
+        }
+
+        if (n_dims < n) {
+            int k = n_dims;
+            if (pz_al16(xp + k) && pz_al16(yp + k)) {
+                for (; k + 8 <= n; k += 8) {
+                    *(uint4 *) (yp + k) = *(const uint4 *) (xp + k);
+                }
+            }
+            for (; k < n; ++k) {
+                yp[k] = xp[k];
+            }
+        }
+    }
+
+    flush();
+}

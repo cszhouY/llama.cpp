@@ -1,50 +1,311 @@
 #include "pzc_common.h"
 
-// split swiglu: dst = silu(gate) * up, one work item per row
-template <typename T>
-static inline void pz_swiglu_split_impl(const T * G, ulong g_off,
-                                        const T * U, ulong u_off,
-                                        T       * D, ulong d_off,
-                                        long ne0, long ne1, long ne2, long ne3,
-                                        long gb1, long gb2, long gb3,
-                                        long ub1, long ub2, long ub3,
-                                        long db1, long db2, long db3,
-                                        int nthreads)
+// swiglu is elementwise, so a contiguous tensor is processed as one flat array
+// and every thread owns one 128 byte cache line: 32 f32 or 64 f16 elements.
+#define PZ_SWIGLU_F32_CL 32
+#define PZ_SWIGLU_F16_CL 64
+
+__attribute__((always_inline))
+static inline int pz_glu_f2i(float f) { union { float f; int i; } u; u.f = f; return u.i; }
+
+__attribute__((always_inline))
+static inline float pz_glu_i2f(int i) { union { float f; int i; } u; u.i = i; return u.f; }
+
+// fast 2^x for x <= 0 (same 5th degree minimax as flash attention), clamps underflow
+__attribute__((always_inline))
+static inline float pz_glu_exp2_neg(float x)
+{
+    x = x > -126.0f ? x : -126.0f;
+    const float kf = x + 12582912.0f;
+    const float r  = x - (kf - 12582912.0f);
+
+    float p = 1.3255156151e-03f;
+    p = p * r + 9.6690306311e-03f;
+    p = p * r + 5.5507368860e-02f;
+    p = p * r + 2.4022281751e-01f;
+    p = p * r + 6.9314699128e-01f;
+    p = p * r + 1.0f;
+
+    return p * pz_glu_i2f((pz_glu_f2i(kf) << 23) + 0x3F800000);
+}
+
+__attribute__((always_inline))
+static inline float4 pz_glu_exp2_neg4(float4 x)
+{
+    const float4 xc = fmax(x, (float4) (-126.0f));
+    const float4 kf = xc + (float4) (12582912.0f);
+    const float4 r  = xc - (kf - (float4) (12582912.0f));
+
+    float4 p = (float4) (1.3255156151e-03f);
+    p = p * r + (float4) (9.6690306311e-03f);
+    p = p * r + (float4) (5.5507368860e-02f);
+    p = p * r + (float4) (2.4022281751e-01f);
+    p = p * r + (float4) (6.9314699128e-01f);
+    p = p * r + (float4) (1.0f);
+
+    float4 pw;
+    pw.x = pz_glu_i2f((pz_glu_f2i(kf.x) << 23) + 0x3F800000);
+    pw.y = pz_glu_i2f((pz_glu_f2i(kf.y) << 23) + 0x3F800000);
+    pw.z = pz_glu_i2f((pz_glu_f2i(kf.z) << 23) + 0x3F800000);
+    pw.w = pz_glu_i2f((pz_glu_f2i(kf.w) << 23) + 0x3F800000);
+    return p * pw;
+}
+
+// reciprocal of d in [1, 2]: magic seed + Newton steps, no SFU division
+__attribute__((always_inline))
+static inline float pz_glu_rcp1(float d)
+{
+    float y = pz_glu_i2f(0x7EF311C3 - pz_glu_f2i(d));
+    y = y * (2.0f - d * y);
+    y = y * (2.0f - d * y);
+    y = y * (2.0f - d * y);
+    return y;
+}
+
+__attribute__((always_inline))
+static inline float4 pz_glu_rcp4(float4 d)
+{
+    float4 y;
+    y.x = pz_glu_i2f(0x7EF311C3 - pz_glu_f2i(d.x));
+    y.y = pz_glu_i2f(0x7EF311C3 - pz_glu_f2i(d.y));
+    y.z = pz_glu_i2f(0x7EF311C3 - pz_glu_f2i(d.z));
+    y.w = pz_glu_i2f(0x7EF311C3 - pz_glu_f2i(d.w));
+
+    const float4 two = (float4) (2.0f);
+    y = y * (two - d * y);
+    y = y * (two - d * y);
+    y = y * (two - d * y);
+    return y;
+}
+
+// silu(g) * u = g * sigmoid(g) * u, always exp(-|g|) so 1 + e stays in [1, 2]
+__attribute__((always_inline))
+static inline float pz_glu_silu_mul1(float g, float u)
+{
+    const float ag = fabs(g);
+    const float e  = pz_glu_exp2_neg(ag * -1.4426950408889634f);
+    const float r  = pz_glu_rcp1(1.0f + e);
+    const float n  = g >= 0.0f ? g : g * e;
+    return (n * r) * u;
+}
+
+__attribute__((always_inline))
+static inline float4 pz_glu_silu_mul4(float4 g, float4 u)
+{
+    const float4 ag = fabs(g);
+    const float4 e  = pz_glu_exp2_neg4(ag * (float4) (-1.4426950408889634f));
+    const float4 r  = pz_glu_rcp4(e + (float4) (1.0f));
+
+    float4 n;
+    n.x = g.x >= 0.0f ? g.x : g.x * e.x;
+    n.y = g.y >= 0.0f ? g.y : g.y * e.y;
+    n.z = g.z >= 0.0f ? g.z : g.z * e.z;
+    n.w = g.w >= 0.0f ? g.w : g.w * e.w;
+    return (n * r) * u;
+}
+
+// f32 full cache line: 8 float4, loop unrolled 2x (2 float4 per step)
+__attribute__((always_inline))
+static inline void pz_swiglu_f32_vec32(const float * __restrict__ gp,
+                                       const float * __restrict__ up,
+                                       float * __restrict__ dp)
+{
+    #pragma clang loop unroll_count(2)
+    for (int k = 0; k < PZ_SWIGLU_F32_CL; k += 8) {
+        const float4 g0 = *(const float4 *) (gp + k);
+        const float4 u0 = *(const float4 *) (up + k);
+        const float4 g1 = *(const float4 *) (gp + k + 4);
+        const float4 u1 = *(const float4 *) (up + k + 4);
+        *(float4 *) (dp + k)     = pz_glu_silu_mul4(g0, u0);
+        *(float4 *) (dp + k + 4) = pz_glu_silu_mul4(g1, u1);
+    }
+}
+
+__attribute__((noinline))
+static void pz_swiglu_f32_tail(const float * gp, const float * up,
+                               float * dp, int len)
+{
+    for (int k = 0; k < len; ++k) {
+        dp[k] = pz_glu_silu_mul1(gp[k], up[k]);
+    }
+}
+
+// f16 full cache line: 16 half4, loop unrolled 2x (2 half4 per step)
+__attribute__((always_inline))
+static inline void pz_swiglu_f16_vec64(const half * __restrict__ gp,
+                                       const half * __restrict__ up,
+                                       half * __restrict__ dp)
+{
+    #pragma clang loop unroll_count(2)
+    for (int k = 0; k < PZ_SWIGLU_F16_CL; k += 8) {
+        const float4 g0 = pz_h2f4(*(const half4 *) (gp + k));
+        const float4 u0 = pz_h2f4(*(const half4 *) (up + k));
+        const float4 g1 = pz_h2f4(*(const half4 *) (gp + k + 4));
+        const float4 u1 = pz_h2f4(*(const half4 *) (up + k + 4));
+        *(half4 *) (dp + k)     = pz_f2h4(pz_glu_silu_mul4(g0, u0));
+        *(half4 *) (dp + k + 4) = pz_f2h4(pz_glu_silu_mul4(g1, u1));
+    }
+}
+
+__attribute__((noinline))
+static void pz_swiglu_f16_tail(const half * gp, const half * up,
+                               half * dp, int len)
+{
+    for (int k = 0; k < len; ++k) {
+        dp[k] = (half) pz_glu_silu_mul1((float) gp[k], (float) up[k]);
+    }
+}
+
+// pzc_swiglu_split_f32: elementwise D = silu(G) * U for f32 tensors.
+//   G, U, D: device pointers plus byte offsets g_off/u_off/d_off; shape
+//   ne0..ne3; gb*/ub*/db*: byte strides. Contiguous tensors are treated as one
+//   flat array with one 32-float (128 B) cache line per work item. silu is
+//   evaluated as exp(-|g|) + Newton reciprocal, no libm or SFU division.
+void pzc_swiglu_split_f32(const float * G, ulong g_off,
+                          const float * U, ulong u_off,
+                          float       * D, ulong d_off,
+                          long ne0, long ne1, long ne2, long ne3,
+                          long gb1, long gb2, long gb3,
+                          long ub1, long ub2, long ub3,
+                          long db1, long db2, long db3)
 {
     const char * g = (const char *) G + g_off;
     const char * u = (const char *) U + u_off;
     char       * d = (char *)       D + d_off;
 
     const long gid = pz_gid();
+    const long nt  = pz_nthreads();
     const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(float);
 
-    for (long r = gid; r < rows; r += nthreads) {
-        long i1 = r % ne1; long t = r / ne1;
-        long i2 = t % ne2; long i3 = t / ne2;
+    const int contig =
+        gb1 == (long) n * ts && gb2 == ne1 * gb1 && gb3 == ne2 * gb2 &&
+        ub1 == (long) n * ts && ub2 == ne1 * ub1 && ub3 == ne2 * ub2 &&
+        db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
 
-        const T * gr = (const T *) (g + i1*gb1 + i2*gb2 + i3*gb3);
-        const T * ur = (const T *) (u + i1*ub1 + i2*ub2 + i3*ub3);
-        T       * dr = (T *)       (d + i1*db1 + i2*db2 + i3*db3);
+    const int nch_row = (n + PZ_SWIGLU_F32_CL - 1) / PZ_SWIGLU_F32_CL;
+    const long total  = rows * (long) n;
+    const long nchunks = contig
+        ? (total + PZ_SWIGLU_F32_CL - 1) / PZ_SWIGLU_F32_CL
+        : rows * (long) nch_row;
+    const int aligned0 = pz_al16((const float *) g) &&
+                         pz_al16((const float *) u) &&
+                         pz_al16((const float *) d);
 
-        for (long i0 = 0; i0 < ne0; ++i0) {
-            const float gv = (float) gr[i0];
-            const float uv = (float) ur[i0];
-            dr[i0] = (T) ((gv / (1.0f + exp(-gv))) * uv);
+    for (long c = gid; c < nchunks; c += nt) {
+        const float * gp;
+        const float * up;
+        float       * dp;
+        int len;
+        int aligned;
+
+        if (contig) {
+            const long base = c * PZ_SWIGLU_F32_CL;
+            const long rem  = total - base;
+            len = rem < PZ_SWIGLU_F32_CL ? (int) rem : PZ_SWIGLU_F32_CL;
+            gp = (const float *) g + base;
+            up = (const float *) u + base;
+            dp = (float *)       d + base;
+            aligned = aligned0;
+        } else {
+            const long r = c / nch_row;
+            const int  j = (int) (c - r * (long) nch_row);
+            const long i1 = r % ne1; const long t = r / ne1;
+            const long i2 = t % ne2; const long i3 = t / ne2;
+            const int  k0 = j * PZ_SWIGLU_F32_CL;
+            len = n - k0;
+            if (len > PZ_SWIGLU_F32_CL) {
+                len = PZ_SWIGLU_F32_CL;
+            }
+            gp = (const float *) (g + i1*gb1 + i2*gb2 + i3*gb3) + k0;
+            up = (const float *) (u + i1*ub1 + i2*ub2 + i3*ub3) + k0;
+            dp = (float *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            aligned = pz_al16(gp) && pz_al16(up) && pz_al16(dp);
+        }
+
+        if (aligned && len == PZ_SWIGLU_F32_CL) {
+            pz_swiglu_f32_vec32(gp, up, dp);
+        } else {
+            pz_swiglu_f32_tail(gp, up, dp, len);
         }
     }
 
     flush();
 }
 
-#define PZ_GLU_ARGS(T) \
-    const T * G, ulong g_off, const T * U, ulong u_off, T * D, ulong d_off, \
-    long ne0, long ne1, long ne2, long ne3, \
-    long gb1, long gb2, long gb3, long ub1, long ub2, long ub3, \
-    long db1, long db2, long db3, int nthreads
+// pzc_swiglu_split_f16: elementwise D = silu(G) * U for f16 tensors.
+//   Same contract as pzc_swiglu_split_f32; a full chunk is 64 half values
+//   (128 B), converted to f32 for the math and rounded back to f16.
+void pzc_swiglu_split_f16(const half * G, ulong g_off,
+                          const half * U, ulong u_off,
+                          half       * D, ulong d_off,
+                          long ne0, long ne1, long ne2, long ne3,
+                          long gb1, long gb2, long gb3,
+                          long ub1, long ub2, long ub3,
+                          long db1, long db2, long db3)
+{
+    const char * g = (const char *) G + g_off;
+    const char * u = (const char *) U + u_off;
+    char       * d = (char *)       D + d_off;
 
-#define PZ_GLU_CALL(T) \
-    pz_swiglu_split_impl<T>(G, g_off, U, u_off, D, d_off, ne0, ne1, ne2, ne3, \
-        gb1, gb2, gb3, ub1, ub2, ub3, db1, db2, db3, nthreads)
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(half);
 
-void pzc_swiglu_split_f32(PZ_GLU_ARGS(float)) { PZ_GLU_CALL(float); }
-void pzc_swiglu_split_f16(PZ_GLU_ARGS(half))  { PZ_GLU_CALL(half);  }
+    const int contig =
+        gb1 == (long) n * ts && gb2 == ne1 * gb1 && gb3 == ne2 * gb2 &&
+        ub1 == (long) n * ts && ub2 == ne1 * ub1 && ub3 == ne2 * ub2 &&
+        db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
+
+    const int nch_row = (n + PZ_SWIGLU_F16_CL - 1) / PZ_SWIGLU_F16_CL;
+    const long total  = rows * (long) n;
+    const long nchunks = contig
+        ? (total + PZ_SWIGLU_F16_CL - 1) / PZ_SWIGLU_F16_CL
+        : rows * (long) nch_row;
+    const int aligned0 = pz_al8((const half *) g) &&
+                         pz_al8((const half *) u) &&
+                         pz_al8((const half *) d);
+
+    for (long c = gid; c < nchunks; c += nt) {
+        const half * gp;
+        const half * up;
+        half       * dp;
+        int len;
+        int aligned;
+
+        if (contig) {
+            const long base = c * PZ_SWIGLU_F16_CL;
+            const long rem  = total - base;
+            len = rem < PZ_SWIGLU_F16_CL ? (int) rem : PZ_SWIGLU_F16_CL;
+            gp = (const half *) g + base;
+            up = (const half *) u + base;
+            dp = (half *)       d + base;
+            aligned = aligned0;
+        } else {
+            const long r = c / nch_row;
+            const int  j = (int) (c - r * (long) nch_row);
+            const long i1 = r % ne1; const long t = r / ne1;
+            const long i2 = t % ne2; const long i3 = t / ne2;
+            const int  k0 = j * PZ_SWIGLU_F16_CL;
+            len = n - k0;
+            if (len > PZ_SWIGLU_F16_CL) {
+                len = PZ_SWIGLU_F16_CL;
+            }
+            gp = (const half *) (g + i1*gb1 + i2*gb2 + i3*gb3) + k0;
+            up = (const half *) (u + i1*ub1 + i2*ub2 + i3*ub3) + k0;
+            dp = (half *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            aligned = pz_al8(gp) && pz_al8(up) && pz_al8(dp);
+        }
+
+        if (aligned && len == PZ_SWIGLU_F16_CL) {
+            pz_swiglu_f16_vec64(gp, up, dp);
+        } else {
+            pz_swiglu_f16_tail(gp, up, dp, len);
+        }
+    }
+
+    flush();
+}

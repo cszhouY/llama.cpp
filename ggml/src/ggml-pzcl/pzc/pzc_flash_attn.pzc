@@ -1,0 +1,753 @@
+#include "pzc_common.h"
+
+// Flash attention forward, head_dim = 128. Entry-point contract is documented
+// at pzc_flash_attn_fwd_hdim128 below.
+
+#define FA_Q_BLOCK    16
+#define FA_KV_BLOCK   64
+#define FA_HD         128
+#define FA_ROWS       2
+#define FA_CITY_PES   16
+#define FA_KSPLIT     (FA_HD / FA_CITY_PES)           // 8
+#define FA_RSPLIT     (FA_KV_BLOCK / FA_CITY_PES)     // 4
+#define FA_LOG2E      1.4426950408889634f
+
+// Per-PE local memory offsets (16 KB available with a 1 KB stack)
+#define FA_LM_Q       0
+#define FA_LM_S       4096
+#define FA_LM_ACC     8192
+
+// Per-city workspace (128 B aligned)
+#define FA_CITY_KT    0                               // 128x64 half = 16384
+#define FA_CITY_V     16384                           // 64x128 half = 16384
+#define FA_CITY_BYTES 32896
+
+// ---------------------------------------------------------------------------
+// Fast 2^x: magic-number rounding + degree-5 minimax polynomial, branchless
+// and no SFU. x <= 0 in softmax; clamp underflow at -126.
+// ---------------------------------------------------------------------------
+__attribute__((always_inline))
+static inline int fa_f2ib(float f) { union { float f; int i; } u; u.f = f; return u.i; }
+
+__attribute__((always_inline))
+static inline float fa_i2fb(int i) { union { float f; int i; } u; u.i = i; return u.f; }
+
+__attribute__((always_inline))
+static inline float fa_exp2(float x)
+{
+    const float xc = (x > -126.0f) ? x : -126.0f;
+    const float kf = xc + 12582912.0f;
+    const float r  = xc - (kf - 12582912.0f);
+
+    float p = 1.3255156151e-03f;
+    p = p * r + 9.6690306311e-03f;
+    p = p * r + 5.5507368860e-02f;
+    p = p * r + 2.4022281751e-01f;
+    p = p * r + 6.9314699128e-01f;
+    p = p * r + 1.0f;
+
+    return p * fa_i2fb((fa_f2ib(kf) << 23) + 0x3F800000);
+}
+
+__attribute__((always_inline))
+static inline float4 fa_exp2_vec(float4 x)
+{
+    const float4 xc = fmax(x, (float4) (-126.0f));
+    const float4 kf = xc + (float4) (12582912.0f);
+    const float4 r  = xc - (kf - (float4) (12582912.0f));
+
+    float4 p = (float4) (1.3255156151e-03f);
+    p = p * r + (float4) (9.6690306311e-03f);
+    p = p * r + (float4) (5.5507368860e-02f);
+    p = p * r + (float4) (2.4022281751e-01f);
+    p = p * r + (float4) (6.9314699128e-01f);
+    p = p * r + (float4) (1.0f);
+
+    // scalar lane reinterpret; vector reinterpret is not reliable on this backend
+    const int e0 = (fa_f2ib(kf.x) << 23) + 0x3F800000;
+    const int e1 = (fa_f2ib(kf.y) << 23) + 0x3F800000;
+    const int e2 = (fa_f2ib(kf.z) << 23) + 0x3F800000;
+    const int e3 = (fa_f2ib(kf.w) << 23) + 0x3F800000;
+
+    float4 out;
+    out.x = p.x * fa_i2fb(e0);
+    out.y = p.y * fa_i2fb(e1);
+    out.z = p.z * fa_i2fb(e2);
+    out.w = p.w * fa_i2fb(e3);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// fp16 MMA with half8 accumulators: C(16xN, ldC, float) = alpha * A(16xK, ldA)
+// * B(KxN, ldB) + beta * C. Thread tid owns rows 2*tid and 2*tid+1 of C.
+// Main loop is hand-written dual-issue asm (macros expanded in this file):
+//   slot 1: 8 v8h.mad.sc for k = 0..7 of the chunk (one per k row)
+//   slot 2: 4 v2d.eldd prefetch next B (cols 0/8/16/24) + i64.add advances pB
+//           + 2 v2d.eldd prefetch next chunk A
+// A is double-buffered per 8 k, B is double-buffered per k; K % 8 == 0.
+// Registers: 8 accumulators + a0/a1 + na0/na1 + b0..b3/nb0..nb3 (20 vectors).
+// ---------------------------------------------------------------------------
+#define FA_MMA_OPERANDS                                                      \
+    : [c00] "+&w"(c00), [c01] "+&w"(c01), [c02] "+&w"(c02), [c03] "+&w"(c03), \
+      [c10] "+&w"(c10), [c11] "+&w"(c11), [c12] "+&w"(c12), [c13] "+&w"(c13), \
+      [a0]  "+&w"(a0),  [a1]  "+&w"(a1),                                      \
+      [b0]  "+&w"(b0),  [b1]  "+&w"(b1),  [b2]  "+&w"(b2),  [b3]  "+&w"(b3),  \
+      [nb0] "+&w"(nb0), [nb1] "+&w"(nb1), [nb2] "+&w"(nb2), [nb3] "+&w"(nb3), \
+      [na0] "+&w"(na0), [na1] "+&w"(na1),                                     \
+      [pb]  "+r"(pb)                                                          \
+    : [fa0] "r"(pa0 + 16), [fa1] "r"(pa1 + 16), [brow] "r"(brow)              \
+    : "memory"
+
+// One k: slot 1 runs 8 mads; slot 2 runs 4 B prefetches + pB advance.
+#define FA_MMA_STEP(j, bp, ebp, e2, e3, e4)                                         \
+    "v8h.mad.sc.s" #j " %[c00], %[" #bp "0], %[a0], %[c00];  v2d.eldd %[" #ebp "0], %[pb],  0\n\t" \
+    "v8h.mad.sc.s" #j " %[c01], %[" #bp "1], %[a0], %[c01];  v2d.eldd %[" #ebp "1], %[pb], 16\n\t" \
+    "v8h.mad.sc.s" #j " %[c02], %[" #bp "2], %[a0], %[c02];  v2d.eldd %[" #ebp "2], %[pb], 32\n\t" \
+    "v8h.mad.sc.s" #j " %[c03], %[" #bp "3], %[a0], %[c03];  v2d.eldd %[" #ebp "3], %[pb], 48\n\t" \
+    "v8h.mad.sc.s" #j " %[c10], %[" #bp "0], %[a1], %[c10];  i64.add %[pb], %[pb], %[brow]\n\t"   \
+    "v8h.mad.sc.s" #j " %[c11], %[" #bp "1], %[a1], %[c11];  " e2 "\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c12], %[" #bp "2], %[a1], %[c12];  " e3 "\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c13], %[" #bp "3], %[a1], %[c13];  " e4 "\n\t"
+
+// Last k: no B prefetch (would pass the end of the tile).
+#define FA_MMA_STEP_LAST(j, bp)                                                     \
+    "v8h.mad.sc.s" #j " %[c00], %[" #bp "0], %[a0], %[c00];  i64.add %[pb], %[pb], %[brow]\n\t" \
+    "v8h.mad.sc.s" #j " %[c01], %[" #bp "1], %[a0], %[c01];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c02], %[" #bp "2], %[a0], %[c02];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c03], %[" #bp "3], %[a0], %[c03];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c10], %[" #bp "0], %[a1], %[c10];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c11], %[" #bp "1], %[a1], %[c11];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c12], %[" #bp "2], %[a1], %[c12];  c.nop\n\t"                            \
+    "v8h.mad.sc.s" #j " %[c13], %[" #bp "3], %[a1], %[c13];  c.nop\n\t"
+
+// Body with cross-chunk prefetch.
+#define FA_MMA_TEXT_PF                                                           \
+    "v4f.rot %[a0], %[na0], 0;  c.nop\n\t"                                      \
+    "v4f.rot %[a1], %[na1], 0;  c.nop\n\t"                                      \
+    FA_MMA_STEP(0, b,  nb, "v2d.eldd %[na0], %[fa0], 0", "c.nop", "c.nop")       \
+    FA_MMA_STEP(1, nb, b,  "v2d.eldd %[na1], %[fa1], 0", "c.nop", "c.nop")       \
+    FA_MMA_STEP(2, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(3, nb, b,   "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(4, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(5, nb, b,   "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(6, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(7, nb, b,   "c.nop", "c.nop", "c.nop")
+
+// Tail body: no prefetch.
+#define FA_MMA_TEXT_TAIL                                                         \
+    "v4f.rot %[a0], %[na0], 0;  c.nop\n\t"                                      \
+    "v4f.rot %[a1], %[na1], 0;  c.nop\n\t"                                      \
+    FA_MMA_STEP(0, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(1, nb, b,   "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(2, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(3, nb, b,   "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(4, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(5, nb, b,   "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP(6, b,  nb,  "c.nop", "c.nop", "c.nop")                           \
+    FA_MMA_STEP_LAST(7, nb)
+
+#define FA_MMA_ASM_PF    __asm__ volatile(FA_MMA_TEXT_PF   FA_MMA_OPERANDS)
+#define FA_MMA_ASM_TAIL  __asm__ volatile(FA_MMA_TEXT_TAIL FA_MMA_OPERANDS)
+
+__attribute__((always_inline))
+static inline void fa_mma_m16n32(const half * A, int ldA,
+                                 const half * B, int ldB,
+                                 float * C, int ldC,
+                                 int K, float alpha, float beta)
+{
+    const int r0 = get_tid() * FA_ROWS;
+
+    const char * pa0 = (const char *) (A + (long) r0 * ldA);
+    const char * pa1 = pa0 + (long) ldA * (long) sizeof(half);
+    const long   brow = (long) ldB * 2;
+    const char * pb   = (const char *) B;
+
+    half8 c00 = {}, c01 = {}, c02 = {}, c03 = {},
+          c10 = {}, c11 = {}, c12 = {}, c13 = {};
+
+    const int NPF = K / 8 - 1;
+
+    half8 na0 = *(const half8 *) pa0;
+    half8 na1 = *(const half8 *) pa1;
+    half8 a0  = na0, a1 = na1;
+    half8 b0  = *(const half8 *) (pb +  0);
+    half8 b1  = *(const half8 *) (pb + 16);
+    half8 b2  = *(const half8 *) (pb + 32);
+    half8 b3  = *(const half8 *) (pb + 48);
+    half8 nb0 = b0, nb1 = b1, nb2 = b2, nb3 = b3;
+
+    pb += brow;                                   // pb always points at the next row to prefetch
+
+    for (int i = 0; i < NPF; ++i) {
+        FA_MMA_ASM_PF;
+        pa0 += 16; pa1 += 16;
+    }
+    FA_MMA_ASM_TAIL;
+
+    float * cp0 = C + (long) r0 * ldC;
+    float * cp1 = cp0 + ldC;
+
+    const int accum = (beta != 0.0f);
+
+    #define FA_STORE(reg, dst) { \
+        float4 lo, hi; \
+        lo.x = alpha * (float) (reg).s0; lo.y = alpha * (float) (reg).s1; \
+        lo.z = alpha * (float) (reg).s2; lo.w = alpha * (float) (reg).s3; \
+        hi.x = alpha * (float) (reg).s4; hi.y = alpha * (float) (reg).s5; \
+        hi.z = alpha * (float) (reg).s6; hi.w = alpha * (float) (reg).s7; \
+        if (accum) { \
+            const float4 ol = *(const float4 *) (dst); \
+            const float4 oh = *(const float4 *) ((dst) + 4); \
+            lo.x += beta * ol.x; lo.y += beta * ol.y; \
+            lo.z += beta * ol.z; lo.w += beta * ol.w; \
+            hi.x += beta * oh.x; hi.y += beta * oh.y; \
+            hi.z += beta * oh.z; hi.w += beta * oh.w; \
+        } \
+        *(float4 *) (dst) = lo; *(float4 *) ((dst) + 4) = hi; }
+
+    FA_STORE(c00, cp0 +  0); FA_STORE(c01, cp0 +  8);
+    FA_STORE(c02, cp0 + 16); FA_STORE(c03, cp0 + 24);
+    FA_STORE(c10, cp1 +  0); FA_STORE(c11, cp1 +  8);
+    FA_STORE(c12, cp1 + 16); FA_STORE(c13, cp1 + 24);
+    #undef FA_STORE
+}
+
+#undef FA_MMA_OPERANDS
+#undef FA_MMA_STEP
+#undef FA_MMA_STEP_LAST
+#undef FA_MMA_TEXT_PF
+#undef FA_MMA_TEXT_TAIL
+#undef FA_MMA_ASM_PF
+#undef FA_MMA_ASM_TAIL
+
+
+// N = 64: split into two N = 32 calls (register budget).
+__attribute__((always_inline))
+static inline void fa_mma_m16n64(const half * A, int ldA,
+                                 const half * B, int ldB,
+                                 float * C, int ldC, int K)
+{
+    fa_mma_m16n32(A, ldA, B,      ldB, C,      ldC, K, 1.0f, 0.0f);
+    fa_mma_m16n32(A, ldA, B + 32, ldB, C + 32, ldC, K, 1.0f, 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Copy / fill helpers: work split across the 8 threads of a PE
+// ---------------------------------------------------------------------------
+
+// Copy nbytes (multiple of 16) in 16 B units, strided over the 8 threads.
+__attribute__((always_inline))
+static inline void fa_copy16(char * d, const char * s, int nbytes)
+{
+    const int tid = get_tid();
+    if (((((uintptr_t) s) | ((uintptr_t) d)) & 15u) == 0u) {
+        const int units = nbytes >> 4;
+        for (int i = tid; i < units; i += 8) {
+            *(uint4 *) (d + (long) i * 16) = *(const uint4 *) (s + (long) i * 16);
+        }
+    } else {
+        for (int i = tid; i < nbytes; i += 8) {
+            d[i] = s[i];
+        }
+    }
+}
+
+// Load nrows x 128 half into a local/city buffer (256 B per row, source row
+// stride src_rb). dst_row_base is the first destination row; rows >= nk are 0.
+__attribute__((always_inline))
+static inline void fa_load_rows(half * dst, const char * src, long src_rb,
+                                int dst_row_base, int nrows, int nk)
+{
+    const int tid = get_tid();
+    const int units = nrows * (FA_HD / 8);            // 16 16 B units per row
+    for (int i = tid; i < units; i += 8) {
+        const int r = i >> 4;
+        const int c = i & 15;
+        char * d = (char *) (dst + (long) (dst_row_base + r) * FA_HD + (long) c * 8);
+        if (dst_row_base + r < nk) {
+            const char * s = src + (long) r * src_rb + (long) c * 16;
+            if (((uintptr_t) s & 15u) == 0u) {
+                *(uint4 *) d = *(const uint4 *) s;
+            } else {
+                for (int b = 0; b < 16; b++) d[b] = s[b];
+            }
+        } else {
+            for (int b = 0; b < 16; b++) d[b] = 0;
+        }
+    }
+}
+
+// q tile: 16 rows x 128 f32 -> 16 rows x 128 half (source row stride qb1 bytes).
+__attribute__((always_inline))
+static inline void fa_load_q(half * qt, const char * src, long qb1, int nrows)
+{
+    const int tid = get_tid();
+    for (int r = tid; r < FA_Q_BLOCK; r += 8) {
+        half * d = qt + (long) r * FA_HD;
+        if (r < nrows) {
+            const char * sp = src + (long) r * qb1;
+            if (((uintptr_t) sp & 15u) == 0u) {
+                const float4 * s4 = (const float4 *) sp;
+                for (int i = 0; i < FA_HD / 4; i++) {
+                    const float4 v = s4[i];                   // 1) load
+                    chgthread();                              // 2) yield thread to hide latency
+                    ((half4 *) d)[i] = __builtin_convertvector(v, half4);   // 3) convert + store
+                }
+            } else {
+                const float * sf = (const float *) sp;
+                for (int i = 0; i < FA_HD; i++) d[i] = (half) sf[i];
+            }
+        } else {
+            for (int i = 0; i < FA_HD; i++) d[i] = (half) 0;
+        }
+    }
+}
+
+// Phase 1b: transpose 8 dim columns of the stage buffer (64x128, stride 128)
+// into 8 rows x 64 cols of K^T. Thread tid handles dim = tid; out-of-range
+// s columns in the stage buffer are already zero.
+__attribute__((always_inline))
+static inline void fa_transpose8(half * kdst, const half * stage, int c0)
+{
+    const int tid = get_tid();
+    half * d = kdst + (long) tid * FA_KV_BLOCK;
+    const half * s = stage + c0 + tid;
+    for (int j = 0; j < FA_KV_BLOCK; j++) {
+        d[j] = s[(long) j * FA_HD];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mask
+// ---------------------------------------------------------------------------
+
+__attribute__((always_inline))
+static inline half fa_neg_inf_h(void)
+{
+    return (half) (-__builtin_inff());
+}
+
+// Read one mask row over a KV block (<= 64 cols) into a 64-bit valid bitmap:
+// bit j = 1 means column j is finite (participates in softmax). Also detect
+// a finite non-zero bias (ALiBi etc.) and set *bias = 1 for the raw-value path.
+__attribute__((always_inline))
+static inline unsigned long long fa_mask_bits_row(const half * mrow, int nk, int * bias)
+{
+    const float ninf = -__builtin_inff();
+    unsigned long long bits = 0;
+    int any_bias = 0;
+    int j = 0;
+
+    if (((uintptr_t) mrow & 7u) == 0u) {
+        for (; j + 4 <= nk; j += 4) {
+            const float4 f = pz_h2f4(*(const half4 *) (mrow + j));
+            if (f.x != ninf) bits |= 1ull << (j + 0);
+            if (f.y != ninf) bits |= 1ull << (j + 1);
+            if (f.z != ninf) bits |= 1ull << (j + 2);
+            if (f.w != ninf) bits |= 1ull << (j + 3);
+            if (f.x != 0.0f || f.y != 0.0f || f.z != 0.0f || f.w != 0.0f) {
+                if ((f.x != ninf && f.x != 0.0f) || (f.y != ninf && f.y != 0.0f) ||
+                    (f.z != ninf && f.z != 0.0f) || (f.w != ninf && f.w != 0.0f)) {
+                    any_bias = 1;
+                }
+            }
+        }
+    }
+    for (; j < nk; ++j) {
+        const float f = (float) mrow[j];
+        if (f != ninf) {
+            bits |= 1ull << j;
+            if (f != 0.0f) any_bias = 1;
+        }
+    }
+
+    *bias = any_bias;
+    return bits;
+}
+
+// Max of one row of 64 floats (16 float4 values, reduced in two halves).
+__attribute__((always_inline))
+static inline float fa_row_max64(const float * ps)
+{
+    const float4 * p4s = (const float4 *) ps;
+    const float4 m4a =
+        fmax(fmax(fmax(p4s[0], p4s[1]), fmax(p4s[2], p4s[3])),
+             fmax(fmax(p4s[4], p4s[5]), fmax(p4s[6], p4s[7])));
+    const float4 m4b =
+        fmax(fmax(fmax(p4s[8],  p4s[9]),  fmax(p4s[10], p4s[11])),
+             fmax(fmax(p4s[12], p4s[13]), fmax(p4s[14], p4s[15])));
+    const float4 m4 = fmax(m4a, m4b);
+    const float h0 = (m4.x > m4.y) ? m4.x : m4.y;
+    const float h1 = (m4.z > m4.w) ? m4.z : m4.w;
+    return (h0 > h1) ? h0 : h1;
+}
+
+// ---------------------------------------------------------------------------
+// One q tile
+// ---------------------------------------------------------------------------
+__attribute__((always_inline))
+static inline void fa_run_window(
+        const float * Q, ulong q_off, long qb1, long qb2, long qb3,
+        const half  * V, ulong v_off, long vb1, long vb2, long vb3,
+        float       * O, ulong o_off, long ob1, long ob2, long ob3,
+        const half  * MASK, ulong mask_off, long mb1, long mb2, long mb3,
+        long mask_ne2, long mask_ne3,
+        const float * SINKS, ulong sinks_off,
+        char * lm, char * kb, const half * ktseg,
+        float sscale, float mask_scale,
+        int lpid, int NT, int NKT, int n_q, int n_kv,
+        int bq, int hq, int hkv, int qi)
+{
+    const int has_mask  = (mb1 != 0);
+    const int has_sinks = (sinks_off != ~(ulong) 0);
+    const int r0 = get_tid() * FA_ROWS;
+
+    half  * qt  = (half  *) (lm + FA_LM_Q);
+    float * st  = (float *) (lm + FA_LM_S);           // S; also reused as P storage
+    half  * pt  = (half  *) (lm + FA_LM_S);
+    float * acc = (float *) (lm + FA_LM_ACC);
+
+
+    const int active = (qi < NT);
+    const int qrow0  = qi * FA_Q_BLOCK;
+    int nq_tile = n_q - qrow0;
+    if (nq_tile > FA_Q_BLOCK) nq_tile = FA_Q_BLOCK;
+    if (nq_tile < 0)          nq_tile = 0;
+
+    // ---- q tile of this PE ----
+    float m[FA_ROWS], l[FA_ROWS];
+    for (int r = 0; r < FA_ROWS; ++r) {
+        m[r] = -3.0e38f;                              // finite sentinel: no NaN if a row is fully masked
+        l[r] = 0.0f;
+    }
+
+    for (int i = get_tid(); i < FA_Q_BLOCK * FA_HD; i += 8) acc[i] = 0.0f;
+    if (active) {
+        const char * qsrc = (const char *) Q + q_off + (long) bq * qb3
+                          + (long) hq * qb2 + (long) qrow0 * qb1;
+        fa_load_q(qt, qsrc, qb1, nq_tile);
+    }
+    // flush_L2();
+    sync_L2();
+
+    // ---- mask row base (broadcast by head/batch) ----
+    const char * mbase = (const char *) MASK + mask_off
+                       + (long) (hq % mask_ne2) * mb2
+                       + (long) (bq % mask_ne3) * mb3;
+
+    // ---- V row base for KV block 0 ----
+    const char * vbase = (const char *) V + v_off + (long) bq * vb3 + (long) hkv * vb2;
+
+    half * kt = (half *) (kb + FA_CITY_KT);
+    half * vb = (half *) (kb + FA_CITY_V);
+
+    // two mask rows per thread as 64-bit valid bitmaps (kept in registers)
+    unsigned long long mbits[FA_ROWS];
+    int                mbias[FA_ROWS];
+
+    for (int kvi = 0; kvi < NKT; ++kvi) {
+        int nk = n_kv - kvi * FA_KV_BLOCK;
+        if (nk > FA_KV_BLOCK) nk = FA_KV_BLOCK;
+
+        // ---- read mask for this KV block, compress each row to a 64-bit bitmap ----
+        if (active) {
+            for (int r = 0; r < FA_ROWS; ++r) {
+                const int grow_qrow = qrow0 + r0 + r;
+                if (grow_qrow >= n_q) {
+                    mbits[r] = 0ull;
+                    mbias[r] = 0;
+                } else if (!has_mask) {
+                    mbits[r] = (nk >= FA_KV_BLOCK) ? ~0ull : ((1ull << nk) - 1ull);
+                    mbias[r] = 0;
+                } else {
+                    const half * mrow = (const half *) (mbase + (long) grow_qrow * mb1)
+                                      + (long) kvi * FA_KV_BLOCK;
+                    mbits[r] = fa_mask_bits_row(mrow, nk, &mbias[r]);
+                }
+            }
+        }
+
+        // ---- K^T: pre-transposed, each PE takes 8 dim rows x 64 s, 1 KB contiguous ----
+        const int c0 = lpid * FA_KSPLIT;
+        const half * ksg = ktseg + (((long) (hkv * NKT + kvi) * FA_HD + c0) * FA_KV_BLOCK);
+        fa_copy16((char *) (kt + (long) c0 * FA_KV_BLOCK), (const char *) ksg,
+                  FA_KSPLIT * FA_KV_BLOCK * (int) sizeof(half));
+
+        // ---- V: each PE takes 4 rows, 256 B each (source row stride vb1) ----
+        const int rv = lpid * FA_RSPLIT;
+        fa_load_rows(vb, vbase + (long) (kvi * FA_KV_BLOCK + rv) * vb1, vb1,
+                     rv, FA_RSPLIT, nk);
+
+        // visible across the City
+        flush_L1();
+        sync_L2();
+
+        if (active && ((mbits[0] | mbits[1]) != 0ull)) {
+            // ---- S = Q * K^T (16x128 * 128x64) ----
+            fa_mma_m16n64(qt, FA_HD, kt, FA_KV_BLOCK, st, FA_KV_BLOCK, FA_HD);
+
+            // ---- each thread handles its 2 rows: bitmap mask/scale -> max -> P ----
+            for (int r = 0; r < FA_ROWS; ++r) {
+                const int  row      = r0 + r;
+                float *    ps       = st + (long) row * FA_KV_BLOCK;
+                const int  grow_qrow = qrow0 + row;
+                const half * mrow = (const half *) (mbase + (long) grow_qrow * mb1)
+                                  + (long) kvi * FA_KV_BLOCK;
+                const unsigned long long bits = mbits[r];
+
+                // whole row masked in this block: zero P and skip softmax
+                if (bits == 0ull) {
+                    half8 * zp = (half8 *) (pt + (long) row * FA_HD);
+                    const half8 z8 = {};
+                    for (int g = 0; g < FA_KV_BLOCK / 8; ++g) zp[g] = z8;
+                    continue;
+                }
+
+                const bool use_bias = (has_mask != 0) && (mbias[r] != 0);
+
+                float mx;
+                if (use_bias) {
+                    for (int j = 0; j < FA_KV_BLOCK; ++j) {
+                        if (j < nk && ((bits >> j) & 1ull))
+                            ps[j] = ps[j] * sscale + (float) mrow[j] * mask_scale;
+                        else
+                            ps[j] = -__builtin_inff();
+                    }
+                    mx = fa_row_max64(ps);
+                } else {
+                    // masked columns -> -inf; then vectorized scale / max / exp2
+                    unsigned long long inv = ~bits;
+                    while (inv) {
+                        const int j = __builtin_ctzll(inv);
+                        inv &= inv - 1;
+                        ps[j] = -__builtin_inff();
+                    }
+                    const float4 ss = (float4) (sscale);
+                    float4 * p4s = (float4 *) ps;
+                    for (int g = 0; g < FA_KV_BLOCK / 4; ++g) p4s[g] = p4s[g] * ss;
+                    mx = fa_row_max64(ps);
+                }
+
+                const int   grow  = (mx > m[r]);
+                const float mn    = grow ? mx : m[r];
+                float       alpha = 1.0f;
+                if (grow) {
+                    alpha = fa_exp2(m[r] - mn);
+                    m[r]  = mn;
+
+                    float4 * pa = (float4 *) (acc + (long) row * FA_HD);
+                    const float4 av = (float4) (alpha);
+                    for (int cc = 0; cc < FA_HD / 4; ++cc) {
+                        float4 v4 = pa[cc];
+                        v4 = v4 * av;
+                        chgthread();
+                        pa[cc] = v4;
+                    }
+                }
+
+                // P = 2^(S - mn), accumulate row sum (masked S=-inf gives half 0)
+                half4 *      dp  = (half4 *) (pt + (long) row * FA_HD);
+                float4       lv  = (float4) (0.0f);
+                const float4 mnv = (float4) (mn);
+                for (int g = 0; g < FA_KV_BLOCK / 4; ++g) {
+                    const float4 pv = fa_exp2_vec(*(const float4 *) (ps + g * 4) - mnv);
+                    *dp = __builtin_convertvector(pv, half4);
+                    ++dp;
+                    lv = lv + pv;
+                }
+                const float ls = (lv.x + lv.y) + (lv.z + lv.w);
+                l[r] = l[r] * alpha + ls;
+            }
+
+            __builtin_pz_sync_lv(2);
+
+            // ---- acc += P * V (four N = 32 slices) ----
+            for (int j = 0; j < FA_HD / 32; ++j) {
+                fa_mma_m16n32(pt, FA_HD, vb + j * 32, FA_HD, acc + j * 32, FA_HD,
+                              FA_KV_BLOCK, 1.0f, 1.0f);
+            }
+        }
+
+        sync_L2();
+    }
+
+    // ---- normalize and store O ----
+    if (!active) return;
+
+    const float sink2 = has_sinks
+        ? SINKS[(long) (sinks_off / (ulong) sizeof(float)) + hq] * FA_LOG2E
+        : 0.0f;
+
+    for (int r = 0; r < FA_ROWS; ++r) {
+        const int row = r0 + r;
+        if (row >= nq_tile) continue;
+
+        float lr = l[r];
+        if (has_sinks) {
+            const float mr = m[r];
+            const float mf = (sink2 > mr) ? sink2 : mr;
+            const float a  = fa_exp2(mr - mf);
+            lr = lr * a + fa_exp2(sink2 - mf);
+
+            float4 * pa = (float4 *) (acc + (long) row * FA_HD);
+            const float4 av = (float4) (a);
+            for (int cc = 0; cc < FA_HD / 4; ++cc) {
+                pa[cc] = pa[cc] * av;
+            }
+        }
+
+        const float inv = (lr > 1.0e-20f) ? (1.0f / lr) : 0.0f;
+
+        float * op = (float *) ((char *) O + o_off + (long) bq * ob3
+                              + (long) hq * ob1 + (long) (qrow0 + row) * ob2);
+        const float * pa = acc + (long) row * FA_HD;
+        if (((uintptr_t) op & 15u) == 0u) {
+            const float4 iv = (float4) (inv);
+            for (int cc = 0; cc < FA_HD / 4; ++cc) {
+                ((float4 *) op)[cc] = ((const float4 *) pa)[cc] * iv;
+            }
+        } else {
+            for (int cc = 0; cc < FA_HD; ++cc) op[cc] = pa[cc] * inv;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pzc_flash_attn_fwd_hdim128: flash attention forward, head_dim = 128.
+//   Q: f32 [128, N_Q, H, B]; K, V: f16 [128, N_CTX, KV_H, B];
+//   O: f32 [128, H, N_Q, B]; MASK: f16 [N_CTX, N_Q, mask_ne2, mask_ne3];
+//   SINKS: f32 [H] (not read when sinks_off == ~0).
+//   qb*/kb*/vb*/mb*: byte strides of Q/K/V/MASK; B, H, KV_H, N_CTX, N_Q:
+//   sizes; sm_scale: softmax scale; log2_m0/log2_m1: ALiBi log2 slopes.
+//   WS: [0, ncity*FA_CITY_BYTES) city KV buffers, then 64 B aligned K^T
+//   [B][KV_H][NKT][128][64] f16.
+//
+// Algorithm: one City (16 PEs) handles a window of 16 q tiles of one (b, hq);
+// each PE owns one 16-row q tile, thread tid owns rows 2*tid and 2*tid+1.
+// Phase 1 pre-transposes K; phase 2 loops KV blocks of 64: S = Q*K^T via fp16
+// m16n64 MMA, online softmax in log2 domain (per-row mask bitmaps skip masked
+// rows), acc += P*V via four m16n32 MMAs. Q is loaded f32 -> half, O is f32.
+// ---------------------------------------------------------------------------
+void pzc_flash_attn_fwd_hdim128(
+    const float * Q, ulong q_off,
+    const half  * K, ulong k_off,
+    const half  * V, ulong v_off,
+    float       * O, ulong o_off,
+    const half  * MASK, ulong mask_off,
+    const float * SINKS, ulong sinks_off,
+    void        * WS,
+    long B, long H, long KV_H, long N_CTX, long N_Q,
+    long qb1, long qb2, long qb3,
+    long kb1, long kb2, long kb3,
+    long vb1, long vb2, long vb3,
+    long mb1, long mb2, long mb3,
+    long mask_ne2, long mask_ne3,
+    float sm_scale, float log2_m0, float log2_m1)
+{
+    const int cid   = get_pid() / FA_CITY_PES;
+    const int ncity = get_maxpid() / FA_CITY_PES;
+    const int lpid  = get_pid() & (FA_CITY_PES - 1);
+
+    const int HQ  = (int) H;
+    const int HKV = (int) ((KV_H == 0) ? H : KV_H);
+    const int G   = (HKV > 0 && HQ >= HKV) ? (HQ / HKV) : 1;
+    const int BH  = (int) (B * H);
+    const int NT  = (int) ((N_Q + FA_Q_BLOCK  - 1) / FA_Q_BLOCK);
+    const int NKT = (int) ((N_CTX + FA_KV_BLOCK - 1) / FA_KV_BLOCK);
+
+    const int nq  = (int) N_Q;
+    const int nkv = (int) N_CTX;
+
+    char * const base = (char *) WS;
+    char * const kb   = base + (long) cid * FA_CITY_BYTES;
+
+    const ulong kt_off    = ((ulong) ncity * FA_CITY_BYTES + 63ul) & ~63ul;
+    const half * const Kt = (const half *) (base + kt_off);
+
+    const float sscale = sm_scale * FA_LOG2E;
+
+    // O is contiguous f32 [D,H,N,B] from ggml_flash_attn_ext; strides derived here
+    const long ob1 = FA_HD * (long) sizeof(float);
+    const long ob2 = (long) HQ * ob1;
+    const long ob3 = N_Q * ob2;
+
+    int n_head_log2 = 1;
+    while ((n_head_log2 << 1) <= HQ) n_head_log2 <<= 1;
+
+    // ---- phase 1: pre-transpose K to block-major [B][KV_H][NKT][128][64] ----
+    {
+        const int nitems_t = (int) (B * HKV) * NKT;
+        for (int idx = cid; idx < nitems_t; idx += ncity) {
+            const int bh  = idx / NKT;
+            const int kvi = idx - bh * NKT;
+            const int bb  = bh / HKV;
+            const int hkv = bh - bb * HKV;
+
+            const char * ksrc = (const char *) K + k_off + (long) bb * kb3
+                              + (long) hkv * kb2 + (long) (kvi * FA_KV_BLOCK) * kb1;
+
+            int nk = nkv - kvi * FA_KV_BLOCK;
+            if (nk > FA_KV_BLOCK) nk = FA_KV_BLOCK;
+            if (nk < 0) nk = 0;
+
+            // 1a) copy full 256 B rows into the city stage buffer (reuses K^T area)
+            half * stage = (half *) (kb + FA_CITY_KT);
+            const int rv = lpid * FA_RSPLIT;
+            fa_load_rows(stage, ksrc + (long) rv * kb1, kb1, rv, FA_RSPLIT, nk);
+            flush_L1();
+            sync_L2();
+
+            // 1b) transpose the stage buffer into global K^T
+            half * kdst = (half *) Kt + ((long) (bh * NKT + kvi) * FA_HD) * FA_KV_BLOCK;
+            fa_transpose8(kdst + lpid * FA_KSPLIT * FA_KV_BLOCK, stage, lpid * FA_KSPLIT);
+            sync_L2();
+        }
+    }
+    flush();
+    sync();
+
+    // ---- phase 2: work distribution ----
+    const int NWin   = (NT + FA_CITY_PES - 1) / FA_CITY_PES;
+    const int nitems = BH * NWin;
+    const int hlf    = NWin >> 1;                      // complementary pairing (better causal load balance)
+
+    for (int idx = cid; idx < nitems; idx += ncity) {
+        const int pos = idx / BH;
+        const int bh  = idx - pos * BH;
+        const int w   = (pos < hlf) ? (NWin - 1 - pos) : (pos - hlf);
+        const int qb  = w * FA_CITY_PES;
+
+        const int bq  = bh / HQ;
+        const int hq  = bh - bq * HQ;
+        const int hkv = hq / G;
+
+        const int qi = qb + lpid;
+
+        // ALiBi slope = 2^(log2(m0) * e): no pow(), which would overflow the 1 KB stack
+        // when max_bias == 0 the host passes log2_m0 = log2_m1 = 0, so slope = 1
+        float slope = 1.0f;
+        if (log2_m0 != 0.0f || log2_m1 != 0.0f) {
+            slope = hq < n_head_log2
+                  ? fa_exp2(log2_m0 * (float) (hq + 1))
+                  : fa_exp2(log2_m1 * (float) (2 * (hq - n_head_log2) + 1));
+        }
+
+        const half * ktseg = Kt + (long) (bq * HKV) * (long) NKT * FA_HD * FA_KV_BLOCK;
+
+        char * const lm = (char *) (((uintptr_t) get_local_mem_addr() + 63ul) & ~(uintptr_t) 63ul);
+
+
+        fa_run_window(Q, q_off, qb1, qb2, qb3,
+                      V, v_off, vb1, vb2, vb3,
+                      O, o_off, ob1, ob2, ob3,
+                      MASK, mask_off, mb1, mb2, mb3,
+                      mask_ne2, mask_ne3,
+                      SINKS, sinks_off,
+                      lm, kb, ktseg,
+                      sscale, slope * FA_LOG2E,
+                      lpid, NT, NKT, nq, nkv,
+                      bq, hq, hkv, qi);
+    }
+
+    flush();
+}

@@ -1,58 +1,652 @@
 #include "pzc_common.h"
 
-// element-wise add/mul with full 4d broadcast of src1
-template <typename T, bool MUL>
-static inline void pz_binary_impl(const T * A, ulong a_off,
-                                  const T * B, ulong b_off,
-                                  T       * D, ulong d_off,
-                                  long ne0, long ne1, long ne2, long ne3,
-                                  long ne10, long ne11, long ne12, long ne13,
-                                  long ab0, long ab1, long ab2, long ab3,
-                                  long bb0, long bb1, long bb2, long bb3,
-                                  long db0, long db1, long db2, long db3,
-                                  int nthreads)
+// add/mul f32: one work item per 128 byte cache line (32 elements)
+// add/mul f16: one work item per 128 byte cache line (64 elements)
+#define PZ_BIN_F32_CL 32
+#define PZ_BIN_F16_CL 64
+
+#define PZ_ADD_F32_V8(off) do { \
+    const float4 a0 = *(const float4 *) (a + (off)); \
+    const float4 b0 = *(const float4 *) (b + (off)); \
+    const float4 a1 = *(const float4 *) (a + (off) + 4); \
+    const float4 b1 = *(const float4 *) (b + (off) + 4); \
+    *(float4 *) (d + (off))     = a0 + b0; \
+    *(float4 *) (d + (off) + 4) = a1 + b1; \
+} while (0)
+
+#define PZ_MUL_F32_V8(off) do { \
+    const float4 a0 = *(const float4 *) (a + (off)); \
+    const float4 b0 = *(const float4 *) (b + (off)); \
+    const float4 a1 = *(const float4 *) (a + (off) + 4); \
+    const float4 b1 = *(const float4 *) (b + (off) + 4); \
+    *(float4 *) (d + (off))     = a0 * b0; \
+    *(float4 *) (d + (off) + 4) = a1 * b1; \
+} while (0)
+
+static inline void pz_add_f32_vec32(const float * __restrict__ a,
+                                    const float * __restrict__ b,
+                                    float * __restrict__ d)
+{
+    PZ_ADD_F32_V8(0);
+    PZ_ADD_F32_V8(8);
+    PZ_ADD_F32_V8(16);
+    PZ_ADD_F32_V8(24);
+}
+
+static inline void pz_mul_f32_vec32(const float * __restrict__ a,
+                                    const float * __restrict__ b,
+                                    float * __restrict__ d)
+{
+    PZ_MUL_F32_V8(0);
+    PZ_MUL_F32_V8(8);
+    PZ_MUL_F32_V8(16);
+    PZ_MUL_F32_V8(24);
+}
+
+static inline void pz_add_f32_range(const float * a, const float * b, float * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        for (; k + 4 <= len; k += 4) {
+            *(float4 *) (d + k) = *(const float4 *) (a + k) + *(const float4 *) (b + k);
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = a[k] + b[k];
+    }
+}
+
+static inline void pz_mul_f32_range(const float * a, const float * b, float * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        for (; k + 4 <= len; k += 4) {
+            *(float4 *) (d + k) = *(const float4 *) (a + k) * *(const float4 *) (b + k);
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = a[k] * b[k];
+    }
+}
+
+static inline void pz_add_f32_const(const float * a, float kv, float * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        const float4 bv = {kv, kv, kv, kv};
+        for (; k + 4 <= len; k += 4) {
+            *(float4 *) (d + k) = *(const float4 *) (a + k) + bv;
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = a[k] + kv;
+    }
+}
+
+static inline void pz_mul_f32_const(const float * a, float kv, float * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        const float4 bv = {kv, kv, kv, kv};
+        for (; k + 4 <= len; k += 4) {
+            *(float4 *) (d + k) = *(const float4 *) (a + k) * bv;
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = a[k] * kv;
+    }
+}
+
+static inline void pz_add_f32_chunk(const float * a, const float * brow, float * d,
+                                    long k0, int len, int ne10)
+{
+    if (ne10 == 1) {
+        pz_add_f32_const(a, brow[0], d, len, pz_al16(a) && pz_al16(d));
+        return;
+    }
+    if (k0 + len <= ne10) {
+        const float * b = brow + k0;
+        const int aligned = pz_al16(a) && pz_al16(b) && pz_al16(d);
+        pz_add_f32_range(a, b, d, len, aligned);
+        return;
+    }
+    for (int i = 0; i < len; ++i) {
+        const long bi = (k0 + i) % ne10;
+        d[i] = a[i] + brow[bi];
+    }
+}
+
+static inline void pz_mul_f32_chunk(const float * a, const float * brow, float * d,
+                                    long k0, int len, int ne10)
+{
+    if (ne10 == 1) {
+        pz_mul_f32_const(a, brow[0], d, len, pz_al16(a) && pz_al16(d));
+        return;
+    }
+    if (k0 + len <= ne10) {
+        const float * b = brow + k0;
+        const int aligned = pz_al16(a) && pz_al16(b) && pz_al16(d);
+        pz_mul_f32_range(a, b, d, len, aligned);
+        return;
+    }
+    for (int i = 0; i < len; ++i) {
+        const long bi = (k0 + i) % ne10;
+        d[i] = a[i] * brow[bi];
+    }
+}
+
+#define PZ_ADD_F16_V8(off) do { \
+    const half8 a0 = *(const half8 *) (a + (off)); \
+    const half8 b0 = *(const half8 *) (b + (off)); \
+    const half8 a1 = *(const half8 *) (a + (off) + 8); \
+    const half8 b1 = *(const half8 *) (b + (off) + 8); \
+    *(half8 *) (d + (off))     = a0 + b0; \
+    *(half8 *) (d + (off) + 8) = a1 + b1; \
+} while (0)
+
+#define PZ_MUL_F16_V8(off) do { \
+    const half8 a0 = *(const half8 *) (a + (off)); \
+    const half8 b0 = *(const half8 *) (b + (off)); \
+    const half8 a1 = *(const half8 *) (a + (off) + 8); \
+    const half8 b1 = *(const half8 *) (b + (off) + 8); \
+    *(half8 *) (d + (off))     = a0 * b0; \
+    *(half8 *) (d + (off) + 8) = a1 * b1; \
+} while (0)
+
+static inline void pz_add_f16_vec64(const half * __restrict__ a,
+                                    const half * __restrict__ b,
+                                    half * __restrict__ d)
+{
+    PZ_ADD_F16_V8(0);
+    PZ_ADD_F16_V8(16);
+    PZ_ADD_F16_V8(32);
+    PZ_ADD_F16_V8(48);
+}
+
+static inline void pz_mul_f16_vec64(const half * __restrict__ a,
+                                    const half * __restrict__ b,
+                                    half * __restrict__ d)
+{
+    PZ_MUL_F16_V8(0);
+    PZ_MUL_F16_V8(16);
+    PZ_MUL_F16_V8(32);
+    PZ_MUL_F16_V8(48);
+}
+
+static inline void pz_add_f16_range(const half * a, const half * b, half * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        for (; k + 8 <= len; k += 8) {
+            *(half8 *) (d + k) = *(const half8 *) (a + k) + *(const half8 *) (b + k);
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = (half) (a[k] + b[k]);
+    }
+}
+
+static inline void pz_mul_f16_range(const half * a, const half * b, half * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        for (; k + 8 <= len; k += 8) {
+            *(half8 *) (d + k) = *(const half8 *) (a + k) * *(const half8 *) (b + k);
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = (half) (a[k] * b[k]);
+    }
+}
+
+static inline void pz_add_f16_const(const half * a, half kv, half * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        const half8 bv = (half8) kv;
+        for (; k + 8 <= len; k += 8) {
+            *(half8 *) (d + k) = *(const half8 *) (a + k) + bv;
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = (half) (a[k] + kv);
+    }
+}
+
+static inline void pz_mul_f16_const(const half * a, half kv, half * d,
+                                    int len, int aligned)
+{
+    int k = 0;
+    if (aligned) {
+        const half8 bv = (half8) kv;
+        for (; k + 8 <= len; k += 8) {
+            *(half8 *) (d + k) = *(const half8 *) (a + k) * bv;
+        }
+    }
+    for (; k < len; ++k) {
+        d[k] = (half) (a[k] * kv);
+    }
+}
+
+static inline void pz_add_f16_chunk(const half * a, const half * brow, half * d,
+                                    long k0, int len, int ne10)
+{
+    if (ne10 == 1) {
+        pz_add_f16_const(a, brow[0], d, len, pz_al16(a) && pz_al16(d));
+        return;
+    }
+    if (k0 + len <= ne10) {
+        const half * b = brow + k0;
+        const int aligned = pz_al16(a) && pz_al16(b) && pz_al16(d);
+        pz_add_f16_range(a, b, d, len, aligned);
+        return;
+    }
+    for (int i = 0; i < len; ++i) {
+        const long bi = (k0 + i) % ne10;
+        d[i] = (half) (a[i] + brow[bi]);
+    }
+}
+
+static inline void pz_mul_f16_chunk(const half * a, const half * brow, half * d,
+                                    long k0, int len, int ne10)
+{
+    if (ne10 == 1) {
+        pz_mul_f16_const(a, brow[0], d, len, pz_al16(a) && pz_al16(d));
+        return;
+    }
+    if (k0 + len <= ne10) {
+        const half * b = brow + k0;
+        const int aligned = pz_al16(a) && pz_al16(b) && pz_al16(d);
+        pz_mul_f16_range(a, b, d, len, aligned);
+        return;
+    }
+    for (int i = 0; i < len; ++i) {
+        const long bi = (k0 + i) % ne10;
+        d[i] = (half) (a[i] * brow[bi]);
+    }
+}
+
+static inline void pz_bin_unravel(long r, long ne1, long ne2,
+                                  long * i1, long * i2, long * i3)
+{
+    *i1 = r % ne1;
+    const long t = r / ne1;
+    *i2 = t % ne2;
+    *i3 = t / ne2;
+}
+
+// pzc_add_f32: elementwise D = A + B for f32 tensors.
+//   A, B, D: device pointers plus byte offsets a_off/b_off/d_off.
+//   ne0..ne3: output shape; ab*/bb*/db*: byte strides of A/B/D, dim0 contiguous.
+//   ne10..ne13: shape of B; any dim equal to 1 is broadcast over A/D.
+//   Fast paths: contiguous A/B/D -> flat 32-float (128 B) chunks; single B row
+//   (ne11 = ne12 = ne13 = 1) -> row-broadcast chunk loop; else generic loop.
+void pzc_add_f32(const float * A, ulong a_off, const float * B, ulong b_off, float * D, ulong d_off,
+                 long ne0, long ne1, long ne2, long ne3,
+                 long ne10, long ne11, long ne12, long ne13,
+                 long ab0, long ab1, long ab2, long ab3,
+                 long bb0, long bb1, long bb2, long bb3,
+                 long db0, long db1, long db2, long db3)
 {
     const char * a = (const char *) A + a_off;
     const char * b = (const char *) B + b_off;
     char       * d = (char *)       D + d_off;
 
     const long gid = pz_gid();
-    const long total = ne0 * ne1 * ne2 * ne3;
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(float);
 
-    for (long id = gid; id < total; id += nthreads) {
-        long i0, i1, i2, i3;
-        pz_unravel4(id, ne0, ne1, ne2, &i0, &i1, &i2, &i3);
+    const int contig_a = ab1 == (long) n * ts && ab2 == ne1 * ab1 && ab3 == ne2 * ab2;
+    const int contig_d = db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
+    const int same_b = ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 &&
+                       bb1 == (long) n * ts && bb2 == ne1 * bb1 && bb3 == ne2 * bb2;
+    const int brow_only = ne11 == 1 && ne12 == 1 && ne13 == 1;
+    const int aligned0 = pz_al16((const float *) a) &&
+                         pz_al16((const float *) b) &&
+                         pz_al16((const float *) d);
 
-        const long j0 = i0 % ne10;
-        const long j1 = i1 % ne11;
-        const long j2 = i2 % ne12;
-        const long j3 = i3 % ne13;
+    if (contig_a && contig_d && same_b) {
+        const long total = rows * (long) n;
+        const long nchunks = (total + PZ_BIN_F32_CL - 1) / PZ_BIN_F32_CL;
+        const float * ap = (const float *) a;
+        const float * bp = (const float *) b;
+        float       * dp = (float *)       d;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F32_CL;
+            const long rem  = total - base;
+            const int  len  = rem < PZ_BIN_F32_CL ? (int) rem : PZ_BIN_F32_CL;
+            if (aligned0 && len == PZ_BIN_F32_CL) {
+                pz_add_f32_vec32(ap + base, bp + base, dp + base);
+            } else {
+                pz_add_f32_range(ap + base, bp + base, dp + base, len, aligned0);
+            }
+        }
+    } else if (contig_a && contig_d && brow_only && ne10 == ne0 && (n % PZ_BIN_F32_CL) == 0) {
+        const int  nch = n / PZ_BIN_F32_CL;
+        const long nchunks = rows * (long) nch;
+        const float * ap = (const float *) a;
+        const float * bp = (const float *) b;
+        float       * dp = (float *)       d;
+        const long step_j = nt % nch;
+        int j = (int) (gid % nch);
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F32_CL;
+            const long boff = (long) j * PZ_BIN_F32_CL;
+            if (aligned0) {
+                pz_add_f32_vec32(ap + base, bp + boff, dp + base);
+            } else {
+                pz_add_f32_range(ap + base, bp + boff, dp + base, PZ_BIN_F32_CL, 0);
+            }
+            j = (int) (j + step_j);
+            if (j >= nch) {
+                j -= nch;
+            }
+        }
+    } else {
+        const int  nch = (n + PZ_BIN_F32_CL - 1) / PZ_BIN_F32_CL;
+        const long nchunks = rows * (long) nch;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long r  = c / nch;
+            const int  j  = (int) (c - r * (long) nch);
+            const long k0 = (long) j * PZ_BIN_F32_CL;
+            int len = n - (int) k0;
+            if (len > PZ_BIN_F32_CL) {
+                len = PZ_BIN_F32_CL;
+            }
+            long i1, i2, i3;
+            pz_bin_unravel(r, ne1, ne2, &i1, &i2, &i3);
 
-        const float av = (float) *(const T *) (a + i0*ab0 + i1*ab1 + i2*ab2 + i3*ab3);
-        const float bv = (float) *(const T *) (b + j0*bb0 + j1*bb1 + j2*bb2 + j3*bb3);
-
-        T * dp = (T *) (d + i0*db0 + i1*db1 + i2*db2 + i3*db3);
-        *dp = (T) (MUL ? av * bv : av + bv);
+            const float * ap = (const float *) (a + i1*ab1 + i2*ab2 + i3*ab3) + k0;
+            float       * dp = (float *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            const float * bp = (const float *) (b + (i1 % ne11)*bb1 +
+                                                    (i2 % ne12)*bb2 +
+                                                    (i3 % ne13)*bb3);
+            pz_add_f32_chunk(ap, bp, dp, k0, len, (int) ne10);
+        }
     }
 
     flush();
 }
 
-#define PZ_BINARY_ARGS(T) \
-    const T * A, ulong a_off, const T * B, ulong b_off, T * D, ulong d_off, \
-    long ne0, long ne1, long ne2, long ne3, \
-    long ne10, long ne11, long ne12, long ne13, \
-    long ab0, long ab1, long ab2, long ab3, \
-    long bb0, long bb1, long bb2, long bb3, \
-    long db0, long db1, long db2, long db3, \
-    int nthreads
+// pzc_mul_f32: elementwise D = A * B for f32 tensors.
+//   Signature and broadcast/fast-path contract are the same as pzc_add_f32.
+void pzc_mul_f32(const float * A, ulong a_off, const float * B, ulong b_off, float * D, ulong d_off,
+                 long ne0, long ne1, long ne2, long ne3,
+                 long ne10, long ne11, long ne12, long ne13,
+                 long ab0, long ab1, long ab2, long ab3,
+                 long bb0, long bb1, long bb2, long bb3,
+                 long db0, long db1, long db2, long db3)
+{
+    const char * a = (const char *) A + a_off;
+    const char * b = (const char *) B + b_off;
+    char       * d = (char *)       D + d_off;
 
-#define PZ_BINARY_CALL(T, MUL) \
-    pz_binary_impl<T, MUL>(A, a_off, B, b_off, D, d_off, \
-        ne0, ne1, ne2, ne3, ne10, ne11, ne12, ne13, \
-        ab0, ab1, ab2, ab3, bb0, bb1, bb2, bb3, db0, db1, db2, db3, nthreads)
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(float);
 
-void pzc_add_f32(PZ_BINARY_ARGS(float)) { PZ_BINARY_CALL(float, false); }
-void pzc_add_f16(PZ_BINARY_ARGS(half))  { PZ_BINARY_CALL(half,  false); }
-void pzc_mul_f32(PZ_BINARY_ARGS(float)) { PZ_BINARY_CALL(float, true);  }
-void pzc_mul_f16(PZ_BINARY_ARGS(half))  { PZ_BINARY_CALL(half,  true);  }
+    const int contig_a = ab1 == (long) n * ts && ab2 == ne1 * ab1 && ab3 == ne2 * ab2;
+    const int contig_d = db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
+    const int same_b = ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 &&
+                       bb1 == (long) n * ts && bb2 == ne1 * bb1 && bb3 == ne2 * bb2;
+    const int brow_only = ne11 == 1 && ne12 == 1 && ne13 == 1;
+    const int aligned0 = pz_al16((const float *) a) &&
+                         pz_al16((const float *) b) &&
+                         pz_al16((const float *) d);
+
+    if (contig_a && contig_d && same_b) {
+        const long total = rows * (long) n;
+        const long nchunks = (total + PZ_BIN_F32_CL - 1) / PZ_BIN_F32_CL;
+        const float * ap = (const float *) a;
+        const float * bp = (const float *) b;
+        float       * dp = (float *)       d;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F32_CL;
+            const long rem  = total - base;
+            const int  len  = rem < PZ_BIN_F32_CL ? (int) rem : PZ_BIN_F32_CL;
+            if (aligned0 && len == PZ_BIN_F32_CL) {
+                pz_mul_f32_vec32(ap + base, bp + base, dp + base);
+            } else {
+                pz_mul_f32_range(ap + base, bp + base, dp + base, len, aligned0);
+            }
+        }
+    } else if (contig_a && contig_d && brow_only && ne10 == ne0 && (n % PZ_BIN_F32_CL) == 0) {
+        const int  nch = n / PZ_BIN_F32_CL;
+        const long nchunks = rows * (long) nch;
+        const float * ap = (const float *) a;
+        const float * bp = (const float *) b;
+        float       * dp = (float *)       d;
+        const long step_j = nt % nch;
+        int j = (int) (gid % nch);
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F32_CL;
+            const long boff = (long) j * PZ_BIN_F32_CL;
+            if (aligned0) {
+                pz_mul_f32_vec32(ap + base, bp + boff, dp + base);
+            } else {
+                pz_mul_f32_range(ap + base, bp + boff, dp + base, PZ_BIN_F32_CL, 0);
+            }
+            j = (int) (j + step_j);
+            if (j >= nch) {
+                j -= nch;
+            }
+        }
+    } else {
+        const int  nch = (n + PZ_BIN_F32_CL - 1) / PZ_BIN_F32_CL;
+        const long nchunks = rows * (long) nch;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long r  = c / nch;
+            const int  j  = (int) (c - r * (long) nch);
+            const long k0 = (long) j * PZ_BIN_F32_CL;
+            int len = n - (int) k0;
+            if (len > PZ_BIN_F32_CL) {
+                len = PZ_BIN_F32_CL;
+            }
+            long i1, i2, i3;
+            pz_bin_unravel(r, ne1, ne2, &i1, &i2, &i3);
+
+            const float * ap = (const float *) (a + i1*ab1 + i2*ab2 + i3*ab3) + k0;
+            float       * dp = (float *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            const float * bp = (const float *) (b + (i1 % ne11)*bb1 +
+                                                    (i2 % ne12)*bb2 +
+                                                    (i3 % ne13)*bb3);
+            pz_mul_f32_chunk(ap, bp, dp, k0, len, (int) ne10);
+        }
+    }
+
+    flush();
+}
+
+// pzc_add_f16: elementwise D = A + B for f16 tensors.
+//   Same tensor/broadcast contract as pzc_add_f32; fast path processes one
+//   64-half (128 B) cache line per work item.
+void pzc_add_f16(const half * A, ulong a_off, const half * B, ulong b_off, half * D, ulong d_off,
+                 long ne0, long ne1, long ne2, long ne3,
+                 long ne10, long ne11, long ne12, long ne13,
+                 long ab0, long ab1, long ab2, long ab3,
+                 long bb0, long bb1, long bb2, long bb3,
+                 long db0, long db1, long db2, long db3)
+{
+    const char * a = (const char *) A + a_off;
+    const char * b = (const char *) B + b_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(half);
+
+    const int contig_a = ab1 == (long) n * ts && ab2 == ne1 * ab1 && ab3 == ne2 * ab2;
+    const int contig_d = db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
+    const int same_b = ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 &&
+                       bb1 == (long) n * ts && bb2 == ne1 * bb1 && bb3 == ne2 * bb2;
+    const int brow_only = ne11 == 1 && ne12 == 1 && ne13 == 1;
+    const int aligned0 = pz_al16((const half *) a) &&
+                         pz_al16((const half *) b) &&
+                         pz_al16((const half *) d);
+
+    if (contig_a && contig_d && same_b) {
+        const long total = rows * (long) n;
+        const long nchunks = (total + PZ_BIN_F16_CL - 1) / PZ_BIN_F16_CL;
+        const half * ap = (const half *) a;
+        const half * bp = (const half *) b;
+        half       * dp = (half *)       d;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F16_CL;
+            const long rem  = total - base;
+            const int  len  = rem < PZ_BIN_F16_CL ? (int) rem : PZ_BIN_F16_CL;
+            if (aligned0 && len == PZ_BIN_F16_CL) {
+                pz_add_f16_vec64(ap + base, bp + base, dp + base);
+            } else {
+                pz_add_f16_range(ap + base, bp + base, dp + base, len, aligned0);
+            }
+        }
+    } else if (contig_a && contig_d && brow_only && ne10 == ne0 && (n % PZ_BIN_F16_CL) == 0) {
+        const int  nch = n / PZ_BIN_F16_CL;
+        const long nchunks = rows * (long) nch;
+        const half * ap = (const half *) a;
+        const half * bp = (const half *) b;
+        half       * dp = (half *)       d;
+        const long step_j = nt % nch;
+        int j = (int) (gid % nch);
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F16_CL;
+            const long boff = (long) j * PZ_BIN_F16_CL;
+            if (aligned0) {
+                pz_add_f16_vec64(ap + base, bp + boff, dp + base);
+            } else {
+                pz_add_f16_range(ap + base, bp + boff, dp + base, PZ_BIN_F16_CL, 0);
+            }
+            j = (int) (j + step_j);
+            if (j >= nch) {
+                j -= nch;
+            }
+        }
+    } else {
+        const int  nch = (n + PZ_BIN_F16_CL - 1) / PZ_BIN_F16_CL;
+        const long nchunks = rows * (long) nch;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long r  = c / nch;
+            const int  j  = (int) (c - r * (long) nch);
+            const long k0 = (long) j * PZ_BIN_F16_CL;
+            int len = n - (int) k0;
+            if (len > PZ_BIN_F16_CL) {
+                len = PZ_BIN_F16_CL;
+            }
+            long i1, i2, i3;
+            pz_bin_unravel(r, ne1, ne2, &i1, &i2, &i3);
+
+            const half * ap = (const half *) (a + i1*ab1 + i2*ab2 + i3*ab3) + k0;
+            half       * dp = (half *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            const half * bp = (const half *) (b + (i1 % ne11)*bb1 +
+                                                 (i2 % ne12)*bb2 +
+                                                 (i3 % ne13)*bb3);
+            pz_add_f16_chunk(ap, bp, dp, k0, len, (int) ne10);
+        }
+    }
+
+    flush();
+}
+
+// pzc_mul_f16: elementwise D = A * B for f16 tensors.
+//   Same tensor/broadcast contract and fast paths as pzc_add_f16.
+void pzc_mul_f16(const half * A, ulong a_off, const half * B, ulong b_off, half * D, ulong d_off,
+                 long ne0, long ne1, long ne2, long ne3,
+                 long ne10, long ne11, long ne12, long ne13,
+                 long ab0, long ab1, long ab2, long ab3,
+                 long bb0, long bb1, long bb2, long bb3,
+                 long db0, long db1, long db2, long db3)
+{
+    const char * a = (const char *) A + a_off;
+    const char * b = (const char *) B + b_off;
+    char       * d = (char *)       D + d_off;
+
+    const long gid = pz_gid();
+    const long nt  = pz_nthreads();
+    const long rows = ne1 * ne2 * ne3;
+    const int  n = (int) ne0;
+    const long ts = (long) sizeof(half);
+
+    const int contig_a = ab1 == (long) n * ts && ab2 == ne1 * ab1 && ab3 == ne2 * ab2;
+    const int contig_d = db1 == (long) n * ts && db2 == ne1 * db1 && db3 == ne2 * db2;
+    const int same_b = ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 &&
+                       bb1 == (long) n * ts && bb2 == ne1 * bb1 && bb3 == ne2 * bb2;
+    const int brow_only = ne11 == 1 && ne12 == 1 && ne13 == 1;
+    const int aligned0 = pz_al16((const half *) a) &&
+                         pz_al16((const half *) b) &&
+                         pz_al16((const half *) d);
+
+    if (contig_a && contig_d && same_b) {
+        const long total = rows * (long) n;
+        const long nchunks = (total + PZ_BIN_F16_CL - 1) / PZ_BIN_F16_CL;
+        const half * ap = (const half *) a;
+        const half * bp = (const half *) b;
+        half       * dp = (half *)       d;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F16_CL;
+            const long rem  = total - base;
+            const int  len  = rem < PZ_BIN_F16_CL ? (int) rem : PZ_BIN_F16_CL;
+            if (aligned0 && len == PZ_BIN_F16_CL) {
+                pz_mul_f16_vec64(ap + base, bp + base, dp + base);
+            } else {
+                pz_mul_f16_range(ap + base, bp + base, dp + base, len, aligned0);
+            }
+        }
+    } else if (contig_a && contig_d && brow_only && ne10 == ne0 && (n % PZ_BIN_F16_CL) == 0) {
+        const int  nch = n / PZ_BIN_F16_CL;
+        const long nchunks = rows * (long) nch;
+        const half * ap = (const half *) a;
+        const half * bp = (const half *) b;
+        half       * dp = (half *)       d;
+        const long step_j = nt % nch;
+        int j = (int) (gid % nch);
+        for (long c = gid; c < nchunks; c += nt) {
+            const long base = c * PZ_BIN_F16_CL;
+            const long boff = (long) j * PZ_BIN_F16_CL;
+            if (aligned0) {
+                pz_mul_f16_vec64(ap + base, bp + boff, dp + base);
+            } else {
+                pz_mul_f16_range(ap + base, bp + boff, dp + base, PZ_BIN_F16_CL, 0);
+            }
+            j = (int) (j + step_j);
+            if (j >= nch) {
+                j -= nch;
+            }
+        }
+    } else {
+        const int  nch = (n + PZ_BIN_F16_CL - 1) / PZ_BIN_F16_CL;
+        const long nchunks = rows * (long) nch;
+        for (long c = gid; c < nchunks; c += nt) {
+            const long r  = c / nch;
+            const int  j  = (int) (c - r * (long) nch);
+            const long k0 = (long) j * PZ_BIN_F16_CL;
+            int len = n - (int) k0;
+            if (len > PZ_BIN_F16_CL) {
+                len = PZ_BIN_F16_CL;
+            }
+            long i1, i2, i3;
+            pz_bin_unravel(r, ne1, ne2, &i1, &i2, &i3);
+
+            const half * ap = (const half *) (a + i1*ab1 + i2*ab2 + i3*ab3) + k0;
+            half       * dp = (half *)       (d + i1*db1 + i2*db2 + i3*db3) + k0;
+            const half * bp = (const half *) (b + (i1 % ne11)*bb1 +
+                                                 (i2 % ne12)*bb2 +
+                                                 (i3 % ne13)*bb3);
+            pz_mul_f16_chunk(ap, bp, dp, k0, len, (int) ne10);
+        }
+    }
+
+    flush();
+}

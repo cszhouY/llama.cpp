@@ -1,0 +1,594 @@
+#include "pzc_common.h"
+
+// Flash attention decode (Q seq_len == 1), head_dim = 128. Entry-point contract
+// is documented at pzc_flash_decode_hdim128 below.
+
+#define FD_D             128
+#define FD_LOG2E         1.4426950408889634f
+#define FD_PE_THREADS    8
+#define FD_CITY_PES      16
+#define FD_CITY_THREADS  (FD_CITY_PES * FD_PE_THREADS)   // 128
+
+// Per-PE local memory offsets (64 B aligned)
+//   q     : 128 half = 256 B
+//   acc   : 8 threads x 128 float = 4096 B
+//   merge : 128 float weights/lse = 512 B
+//   red   : 16 float reduction slots = 64 B
+#define FD_LM_Q          0
+#define FD_LM_ACC        256
+#define FD_LM_MERGE      4352
+#define FD_LM_RED        4864
+
+// Per-City global workspace (64 B aligned)
+#define FD_CITY_PART_OUT 0                               // 128*128 float = 65536
+#define FD_CITY_PART_LSE 65536                           // 128 float = 512
+#define FD_CITY_RESULT   66048                           // 128 float = 512
+#define FD_CITY_LSE      66560                           // 1 float (+pad)
+#define FD_CITY_BYTES    66624
+
+// ---------------------------------------------------------------------------
+// Math helpers: no libm (keeps the thread stack small)
+// ---------------------------------------------------------------------------
+__attribute__((always_inline))
+static inline int fd_f2i(float f) { union { float f; int i; } u; u.f = f; return u.i; }
+__attribute__((always_inline))
+static inline float fd_i2f(int i) { union { float f; int i; } u; u.i = i; return u.f; }
+
+// fast 2^x for x <= 0, clamps underflow at -126
+__attribute__((always_inline))
+static inline float fd_exp2(float x)
+{
+    const float xc = (x > -126.0f) ? x : -126.0f;
+    const float kf = xc + 12582912.0f;
+    const float r  = xc - (kf - 12582912.0f);
+
+    float p = 1.3255156151e-03f;
+    p = p * r + 9.6690306311e-03f;
+    p = p * r + 5.5507368860e-02f;
+    p = p * r + 2.4022281751e-01f;
+    p = p * r + 6.9314699128e-01f;
+    p = p * r + 1.0f;
+
+    return p * fd_i2f((fd_f2i(kf) << 23) + 0x3F800000);
+}
+
+__attribute__((always_inline))
+static inline float4 fd_exp2_vec(float4 x)
+{
+    const float4 xc = fmax(x, (float4) (-126.0f));
+    const float4 kf = xc + (float4) (12582912.0f);
+    const float4 r  = xc - (kf - (float4) (12582912.0f));
+
+    float4 p = (float4) (1.3255156151e-03f);
+    p = p * r + (float4) (9.6690306311e-03f);
+    p = p * r + (float4) (5.5507368860e-02f);
+    p = p * r + (float4) (2.4022281751e-01f);
+    p = p * r + (float4) (6.9314699128e-01f);
+    p = p * r + (float4) (1.0f);
+
+    float4 out;
+    out.x = p.x * fd_i2f((fd_f2i(kf.x) << 23) + 0x3F800000);
+    out.y = p.y * fd_i2f((fd_f2i(kf.y) << 23) + 0x3F800000);
+    out.z = p.z * fd_i2f((fd_f2i(kf.z) << 23) + 0x3F800000);
+    out.w = p.w * fd_i2f((fd_f2i(kf.w) << 23) + 0x3F800000);
+    return out;
+}
+
+// reciprocal (magic seed + 3 Newton steps)
+__attribute__((always_inline))
+static inline float fd_rcp1(float d)
+{
+    float y = fd_i2f(0x7EF311C3 - fd_f2i(d));
+    y = y * (2.0f - d * y);
+    y = y * (2.0f - d * y);
+    y = y * (2.0f - d * y);
+    return y;
+}
+
+// fast log2(x) for x > 0; returns -inf for x <= 0
+__attribute__((always_inline))
+static inline float fd_log2(float x)
+{
+    if (x <= 0.0f) {
+        return -__builtin_inff();
+    }
+    union { float f; unsigned int i; } u;
+    u.f = x;
+    int e = (int) ((u.i >> 23) & 0xffu) - 127;
+    u.i = (u.i & 0x007fffffu) | 0x3f800000u;
+    float m = u.f; // [1, 2)
+    if (m > 1.41421356237f) {
+        m *= 0.5f;
+        e += 1;
+    }
+    // y = (m-1)/(m+1), |y| <= 0.1716
+    const float y = (m - 1.0f) * fd_rcp1(m + 1.0f);
+    const float y2 = y * y;
+    const float poly = y * (1.0f + y2 * (0.3333333333f + y2 * (0.2f + y2 * 0.1428571429f)));
+    return (float) e + poly * 2.8853900817779268f; // 2/log(2)
+}
+
+// ---------------------------------------------------------------------------
+// Vectorized QK / PV / acc helpers
+// ---------------------------------------------------------------------------
+
+// dot(Q_f16[128], K_f16[128]): f16 vector multiply, widened to f32 before accumulate
+__attribute__((always_inline))
+static inline float fd_dot_row(const half * q, const half * k)
+{
+    if (pz_al8(k)) {
+        const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+        float4 s0 = z, s1 = z, s2 = z, s3 = z;
+        for (int d = 0; d < FD_D; d += 16) {
+            const half4 q0 = *(const half4 *) (q + d +  0);
+            const half4 q1 = *(const half4 *) (q + d +  4);
+            const half4 q2 = *(const half4 *) (q + d +  8);
+            const half4 q3 = *(const half4 *) (q + d + 12);
+            const half4 k0 = *(const half4 *) (k + d +  0);
+            const half4 k1 = *(const half4 *) (k + d +  4);
+            const half4 k2 = *(const half4 *) (k + d +  8);
+            const half4 k3 = *(const half4 *) (k + d + 12);
+            chgthread();
+            s0 = s0 + pz_h2f4(q0 * k0);
+            s1 = s1 + pz_h2f4(q1 * k1);
+            s2 = s2 + pz_h2f4(q2 * k2);
+            s3 = s3 + pz_h2f4(q3 * k3);
+        }
+        const float4 s = (s0 + s1) + (s2 + s3);
+        return (s.x + s.y) + (s.z + s.w);
+    }
+    float sum = 0.0f;
+    for (int d = 0; d < FD_D; ++d) {
+        const half h = (half) (q[d] * k[d]);
+        sum += (float) h;
+    }
+    return sum;
+}
+
+// acc[128] += p * V[128]: f16 vector multiply, f32 accumulate into local acc
+__attribute__((always_inline))
+static inline void fd_pv_add(float * acc, const half * v, half ph)
+{
+    const half4 p4 = (half4) ph;
+    if (pz_al8(v)) {
+        for (int d = 0; d < FD_D; d += 8) {
+            const half4 v0 = *(const half4 *) (v + d + 0);
+            const half4 v1 = *(const half4 *) (v + d + 4);
+            const float4 a0 = *(const float4 *) (acc + d + 0);
+            const float4 a1 = *(const float4 *) (acc + d + 4);
+            chgthread();
+            const float4 p0 = pz_h2f4(v0 * p4);
+            const float4 p1 = pz_h2f4(v1 * p4);
+            *(float4 *) (acc + d + 0) = a0 + p0;
+            *(float4 *) (acc + d + 4) = a1 + p1;
+        }
+    } else {
+        for (int d = 0; d < FD_D; ++d) {
+            const half h = (half) (v[d] * ph);
+            acc[d] += (float) h;
+        }
+    }
+}
+
+__attribute__((always_inline))
+static inline void fd_acc_scale(float * acc, float alpha)
+{
+    const float4 av = (float4) alpha;
+    for (int d = 0; d < FD_D; d += 8) {
+        *(float4 *) (acc + d + 0) = *(const float4 *) (acc + d + 0) * av;
+        *(float4 *) (acc + d + 4) = *(const float4 *) (acc + d + 4) * av;
+    }
+}
+
+__attribute__((always_inline))
+static inline void fd_store_zero(float * dst)
+{
+    const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = 0; d < FD_D; d += 4) {
+        *(float4 *) (dst + d) = z;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pzc_flash_decode_hdim128: flash attention decode (N_Q == 1), head_dim = 128.
+//   Q: f32 [128, 1, H, B] (strides qb2/qb3); K, V: f16 [128, N_CTX, KV_H, B];
+//   O: f32 [128, H, 1, B] (contiguous, strides derived); MASK: f16
+//   [N_CTX, mask_ne2, mask_ne3]; SINKS: f32 [H] (not read when sinks_off == ~0).
+//   kb*/vb*/mb*: byte strides; B, H, KV_H, N_CTX: sizes; sm_scale: softmax
+//   scale; log2_m0/log2_m1: ALiBi log2 slopes.
+//   WS: one FD_CITY_BYTES workspace per City (partial out/lse, city result).
+//
+// Algorithm: one work item = (b, hq), B*H items; G = max(1, ncity/(B*H)) cities
+// share an item. All G*128 threads stride over KV tokens: f16 QK dot and PV
+// with online softmax in log2 domain, f32 accumulate in LM. Each City reduces
+// its 128 partial outputs via flush_L1 + sync_L2 + LM; when G > 1 the first
+// City's (lpid 0, tid 0) thread merges the G City results through WS.
+// All math is inline (no libm) to fit the 2 KB thread stack.
+// ---------------------------------------------------------------------------
+void pzc_flash_decode_hdim128(
+    const float * Q, ulong q_off,
+    const half  * K, ulong k_off,
+    const half  * V, ulong v_off,
+    float       * O, ulong o_off,
+    const half  * MASK, ulong mask_off,
+    const float * SINKS, ulong sinks_off,
+    void        * WS,
+    long B, long H, long KV_H, long N_CTX,
+    long qb2, long qb3,
+    long kb1, long kb2, long kb3,
+    long vb1, long vb2, long vb3,
+    long mb1, long mb2, long mb3,
+    long mask_ne2, long mask_ne3,
+    float sm_scale, float log2_m0, float log2_m1)
+{
+    const int cid   = get_pid() / FD_CITY_PES;
+    const int ncity = get_maxpid() / FD_CITY_PES;
+    const int lpid  = get_pid() & (FD_CITY_PES - 1);
+    const int tid   = get_tid();
+
+    const int HQ  = (int) H;
+    const int HKV = (int) ((KV_H == 0) ? H : KV_H);
+    const int GQA = (HKV > 0 && HQ >= HKV) ? (HQ / HKV) : 1;
+
+    const int nitems    = (int) (B * H);
+    const int G         = (nitems > 0 && nitems < ncity) ? (ncity / nitems) : 1;
+    const int n_groups  = ncity / G;
+    const int waves     = (nitems + n_groups - 1) / n_groups;
+    const int group     = cid / G;
+    const int sub       = cid - group * G;
+
+    const int has_mask  = (mb1 != 0);
+    const int has_sinks = (sinks_off != ~(ulong) 0);
+
+    int n_head_log2 = 1;
+    while ((n_head_log2 << 1) <= HQ) n_head_log2 <<= 1;
+
+    const float sscale = sm_scale * FD_LOG2E;
+
+    const long ob1 = FD_D * (long) sizeof(float);
+    const long ob2 = HQ * ob1;
+    const long ob3 = ob2; // N_Q = 1
+
+    char * const lm = (char *) (((uintptr_t) get_local_mem_addr() + 63ul) & ~(uintptr_t) 63ul);
+    half  * const qlm = (half  *) (lm + FD_LM_Q);
+    float * const acc = (float *) (lm + FD_LM_ACC) + tid * FD_D;
+    float * const wbuf = (float *) (lm + FD_LM_MERGE);
+    float * const red  = (float *) (lm + FD_LM_RED);
+
+    char  * const wsc      = (char  *) WS + (long) cid * FD_CITY_BYTES;
+    float * const part_out = (float *) (wsc + FD_CITY_PART_OUT);
+    float * const part_lse = (float *) (wsc + FD_CITY_PART_LSE);
+    float * const city_out = (float *) (wsc + FD_CITY_RESULT);
+    float * const city_lse = (float *) (wsc + FD_CITY_LSE);
+
+    const int tid_city = lpid * FD_PE_THREADS + tid;
+    const int nthreads_g = G * FD_CITY_THREADS;
+    const int tid_g = sub * FD_CITY_THREADS + tid_city;
+
+    const int nkv = (int) N_CTX;
+
+    for (int wave = 0; wave < waves; ++wave) {
+        const int item = wave * n_groups + group;
+        const int active = (group < n_groups) && (item < nitems);
+
+        int bq = 0;
+        int hq = 0;
+
+        if (active) {
+            bq = item / HQ;
+            hq = item - bq * HQ;
+            const int hkv = hq / GQA;
+
+            // ---- load Q (f32 -> half) into LM, 8 threads x 16 elements ----
+            const float * qrow = (const float *) ((const char *) Q + q_off
+                                + (long) bq * qb3 + (long) hq * qb2);
+            const int dq = tid * 16;
+            if (pz_al16(qrow)) {
+                const float4 f0 = *(const float4 *) (qrow + dq +  0);
+                const float4 f1 = *(const float4 *) (qrow + dq +  4);
+                const float4 f2 = *(const float4 *) (qrow + dq +  8);
+                const float4 f3 = *(const float4 *) (qrow + dq + 12);
+                chgthread();
+                *(half4 *) (qlm + dq +  0) = pz_f2h4(f0);
+                *(half4 *) (qlm + dq +  4) = pz_f2h4(f1);
+                *(half4 *) (qlm + dq +  8) = pz_f2h4(f2);
+                *(half4 *) (qlm + dq + 12) = pz_f2h4(f3);
+            } else {
+                for (int d = dq; d < dq + 16; ++d) {
+                    qlm[d] = (half) qrow[d];
+                }
+            }
+            __builtin_pz_sync_lv(2);
+
+            fd_store_zero(acc);
+
+            float slope = 1.0f;
+            if (log2_m0 != 0.0f || log2_m1 != 0.0f) {
+                slope = hq < n_head_log2
+                      ? fd_exp2(log2_m0 * (float) (hq + 1))
+                      : fd_exp2(log2_m1 * (float) (2 * (hq - n_head_log2) + 1));
+            }
+            const float mask_scale = slope * FD_LOG2E;
+
+            const half * mrow = has_mask
+                ? (const half *) ((const char *) MASK + mask_off
+                    + (long) (hq % (int) mask_ne2) * mb2
+                    + (long) (bq % (int) mask_ne3) * mb3)
+                : (const half *) 0;
+
+            const char * kbase = (const char *) K + k_off + (long) bq * kb3 + (long) hkv * kb2;
+            const char * vbase = (const char *) V + v_off + (long) bq * vb3 + (long) hkv * vb2;
+
+            float m = -3.0e38f;
+            float l = 0.0f;
+            int   have = 0;
+
+            for (int j = tid_g; j < nkv; j += nthreads_g) {
+                float bias = 0.0f;
+                if (has_mask) {
+                    const half mh = mrow[j];
+                    chgthread();
+                    const float mv = (float) mh;
+                    if (mv == -__builtin_inff()) {
+                        continue;
+                    }
+                    bias = mv * mask_scale;
+                }
+
+                const half * krow = (const half *) (kbase + (long) j * kb1);
+                const float score = fd_dot_row(qlm, krow) * sscale + bias;
+
+                float p;
+                if (!have) {
+                    have = 1;
+                    m = score;
+                    l = 1.0f;
+                    p = 1.0f;
+                } else if (score > m) {
+                    const float alpha = fd_exp2(m - score);
+                    m = score;
+                    l *= alpha;
+                    fd_acc_scale(acc, alpha);
+                    p = 1.0f;
+                    l += p;
+                } else {
+                    p = fd_exp2(score - m);
+                    l += p;
+                }
+
+                const half * vrow = (const half *) (vbase + (long) j * vb1);
+                fd_pv_add(acc, vrow, (half) p);
+            }
+
+            // ---- write local partial out/lse to global workspace ----
+            float * const pout = part_out + (long) tid_city * FD_D;
+            float lse;
+            if (have && l > 0.0f) {
+                const float inv = fd_rcp1(l);
+                const float4 iv = (float4) inv;
+                for (int d = 0; d < FD_D; d += 8) {
+                    *(float4 *) (pout + d + 0) = *(const float4 *) (acc + d + 0) * iv;
+                    *(float4 *) (pout + d + 4) = *(const float4 *) (acc + d + 4) * iv;
+                }
+                lse = m + fd_log2(l);
+            } else {
+                fd_store_zero(pout);
+                lse = -__builtin_inff();
+            }
+            part_lse[tid_city] = lse;
+        }
+
+        // before City reduction: flush_L1 to L2 + City sync
+        flush_L1();
+        sync_L2();
+
+        // ---- City reduction: done by the 8 threads of PE lpid == 0 ----
+        if (active && lpid == 0) {
+            const int lbase = tid * 16;
+            float * const lw = wbuf + lbase;
+
+            const float4 l0 = *(const float4 *) (part_lse + lbase +  0);
+            const float4 l1 = *(const float4 *) (part_lse + lbase +  4);
+            const float4 l2 = *(const float4 *) (part_lse + lbase +  8);
+            const float4 l3 = *(const float4 *) (part_lse + lbase + 12);
+            *(float4 *) (lw +  0) = l0;
+            *(float4 *) (lw +  4) = l1;
+            *(float4 *) (lw +  8) = l2;
+            *(float4 *) (lw + 12) = l3;
+
+            float lmax = l0.x;
+            if (l0.y > lmax) lmax = l0.y;
+            if (l0.z > lmax) lmax = l0.z;
+            if (l0.w > lmax) lmax = l0.w;
+            if (l1.x > lmax) lmax = l1.x;
+            if (l1.y > lmax) lmax = l1.y;
+            if (l1.z > lmax) lmax = l1.z;
+            if (l1.w > lmax) lmax = l1.w;
+            if (l2.x > lmax) lmax = l2.x;
+            if (l2.y > lmax) lmax = l2.y;
+            if (l2.z > lmax) lmax = l2.z;
+            if (l2.w > lmax) lmax = l2.w;
+            if (l3.x > lmax) lmax = l3.x;
+            if (l3.y > lmax) lmax = l3.y;
+            if (l3.z > lmax) lmax = l3.z;
+            if (l3.w > lmax) lmax = l3.w;
+            red[tid] = lmax;
+            __builtin_pz_sync_lv(2);
+
+            float mx = red[0];
+            for (int i = 1; i < FD_PE_THREADS; ++i) {
+                if (red[i] > mx) mx = red[i];
+            }
+
+            if (mx < -1.0e30f) {
+                // no valid KV token in this City
+                if (G == 1) {
+                    const int d0 = tid * 16;
+                    float * const op = (float *) ((char *) O + o_off
+                        + (long) bq * ob3 + (long) hq * ob1) + d0;
+                    const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (pz_al16(op)) {
+                        *(float4 *) (op +  0) = z;
+                        *(float4 *) (op +  4) = z;
+                        *(float4 *) (op +  8) = z;
+                        *(float4 *) (op + 12) = z;
+                    } else {
+                        for (int d = 0; d < 16; ++d) op[d] = 0.0f;
+                    }
+                } else {
+                    const int d0 = tid * 16;
+                    float * const co = city_out + d0;
+                    const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+                    *(float4 *) (co +  0) = z;
+                    *(float4 *) (co +  4) = z;
+                    *(float4 *) (co +  8) = z;
+                    *(float4 *) (co + 12) = z;
+                    if (tid == 0) {
+                        *city_lse = -__builtin_inff();
+                    }
+                }
+            } else {
+                const float4 mxv = (float4) mx;
+                const float4 w0 = fd_exp2_vec(l0 - mxv);
+                const float4 w1 = fd_exp2_vec(l1 - mxv);
+                const float4 w2 = fd_exp2_vec(l2 - mxv);
+                const float4 w3 = fd_exp2_vec(l3 - mxv);
+                *(float4 *) (lw +  0) = w0;
+                *(float4 *) (lw +  4) = w1;
+                *(float4 *) (lw +  8) = w2;
+                *(float4 *) (lw + 12) = w3;
+                const float4 ws4 = (w0 + w1) + (w2 + w3);
+                red[FD_PE_THREADS + tid] = (ws4.x + ws4.y) + (ws4.z + ws4.w);
+                __builtin_pz_sync_lv(2);
+
+                float sw = red[FD_PE_THREADS];
+                for (int i = 1; i < FD_PE_THREADS; ++i) {
+                    sw += red[FD_PE_THREADS + i];
+                }
+
+                const int d0 = tid * 16;
+                const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+                float4 c0 = z, c1 = z, c2 = z, c3 = z;
+                for (int p = 0; p < FD_CITY_THREADS; p += 2) {
+                    const float4 wv0 = (float4) wbuf[p + 0];
+                    const float4 wv1 = (float4) wbuf[p + 1];
+                    const float * const po0 = part_out + (long) (p + 0) * FD_D + d0;
+                    const float * const po1 = part_out + (long) (p + 1) * FD_D + d0;
+                    const float4 p00 = *(const float4 *) (po0 +  0);
+                    const float4 p01 = *(const float4 *) (po0 +  4);
+                    const float4 p02 = *(const float4 *) (po0 +  8);
+                    const float4 p03 = *(const float4 *) (po0 + 12);
+                    const float4 p10 = *(const float4 *) (po1 +  0);
+                    const float4 p11 = *(const float4 *) (po1 +  4);
+                    const float4 p12 = *(const float4 *) (po1 +  8);
+                    const float4 p13 = *(const float4 *) (po1 + 12);
+                    chgthread();
+                    c0 = c0 + p00 * wv0 + p10 * wv1;
+                    c1 = c1 + p01 * wv0 + p11 * wv1;
+                    c2 = c2 + p02 * wv0 + p12 * wv1;
+                    c3 = c3 + p03 * wv0 + p13 * wv1;
+                }
+
+                if (G == 1) {
+                    float scale = fd_rcp1(sw);
+                    if (has_sinks) {
+                        const float sink2 = SINKS[(long) (sinks_off / (ulong) sizeof(float)) + hq] * FD_LOG2E;
+                        const float nm = (sink2 > mx) ? sink2 : mx;
+                        const float a  = fd_exp2(mx - nm);
+                        const float b  = fd_exp2(sink2 - nm);
+                        scale = fd_rcp1(a * sw + b) * a;
+                    }
+                    const float4 sv = (float4) scale;
+                    float * const op = (float *) ((char *) O + o_off
+                        + (long) bq * ob3 + (long) hq * ob1) + d0;
+                    if (pz_al16(op)) {
+                        *(float4 *) (op +  0) = c0 * sv;
+                        *(float4 *) (op +  4) = c1 * sv;
+                        *(float4 *) (op +  8) = c2 * sv;
+                        *(float4 *) (op + 12) = c3 * sv;
+                    } else {
+                        op[ 0] = c0.x * scale; op[ 1] = c0.y * scale;
+                        op[ 2] = c0.z * scale; op[ 3] = c0.w * scale;
+                        op[ 4] = c1.x * scale; op[ 5] = c1.y * scale;
+                        op[ 6] = c1.z * scale; op[ 7] = c1.w * scale;
+                        op[ 8] = c2.x * scale; op[ 9] = c2.y * scale;
+                        op[10] = c2.z * scale; op[11] = c2.w * scale;
+                        op[12] = c3.x * scale; op[13] = c3.y * scale;
+                        op[14] = c3.z * scale; op[15] = c3.w * scale;
+                    }
+                } else {
+                    const float scale = fd_rcp1(sw);
+                    const float4 sv = (float4) scale;
+                    float * const co = city_out + d0;
+                    *(float4 *) (co +  0) = c0 * sv;
+                    *(float4 *) (co +  4) = c1 * sv;
+                    *(float4 *) (co +  8) = c2 * sv;
+                    *(float4 *) (co + 12) = c3 * sv;
+                    if (tid == 0) {
+                        *city_lse = mx + fd_log2(sw);
+                    }
+                }
+            }
+        }
+
+        sync_L2();
+
+        // ---- cross-City reduction (G > 1): flush + sync, merge through global memory ----
+        if (G > 1) {
+            flush();
+            sync();
+
+            if (active && sub == 0 && lpid == 0 && tid == 0) {
+                const int base_city = group * G;
+                float mx = -__builtin_inff();
+                for (int k = 0; k < G; ++k) {
+                    const char * wc = (char *) WS + (long) (base_city + k) * FD_CITY_BYTES;
+                    const float lse = *(const float *) (wc + FD_CITY_LSE);
+                    if (lse > mx) mx = lse;
+                }
+
+                float * const op = (float *) ((char *) O + o_off
+                    + (long) bq * ob3 + (long) hq * ob1);
+
+                if (mx < -1.0e30f) {
+                    fd_store_zero(op);
+                } else {
+                    float * const tmp = (float *) (lm + FD_LM_Q);
+                    fd_store_zero(tmp);
+
+                    float sw = 0.0f;
+                    for (int k = 0; k < G; ++k) {
+                        const char * wc = (char *) WS + (long) (base_city + k) * FD_CITY_BYTES;
+                        const float lse = *(const float *) (wc + FD_CITY_LSE);
+                        const float w = (lse < -1.0e30f) ? 0.0f : fd_exp2(lse - mx);
+                        sw += w;
+                        const float * const co = (const float *) (wc + FD_CITY_RESULT);
+                        const float4 wv = (float4) w;
+                        for (int d = 0; d < FD_D; d += 4) {
+                            *(float4 *) (tmp + d) = *(const float4 *) (tmp + d) + *(const float4 *) (co + d) * wv;
+                        }
+                    }
+
+                    float scale = fd_rcp1(sw);
+                    if (has_sinks) {
+                        const float sink2 = SINKS[(long) (sinks_off / (ulong) sizeof(float)) + hq] * FD_LOG2E;
+                        const float nm = (sink2 > mx) ? sink2 : mx;
+                        const float a  = fd_exp2(mx - nm);
+                        const float b  = fd_exp2(sink2 - nm);
+                        scale = fd_rcp1(a * sw + b) * a;
+                    }
+                    const float4 sv = (float4) scale;
+                    for (int d = 0; d < FD_D; d += 4) {
+                        *(float4 *) (op + d) = *(const float4 *) (tmp + d) * sv;
+                    }
+                }
+            }
+
+            if (wave + 1 < waves) {
+                sync();
+            }
+        }
+    }
+
+    flush();
+}

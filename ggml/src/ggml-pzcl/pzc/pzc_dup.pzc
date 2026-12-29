@@ -1,28 +1,58 @@
 #include "pzc_common.h"
 
-// element-wise copy, dst is contiguous, src may be a permuted view
+// copy one row: n elements of ts bytes, source stride sb0
+static inline void pz_dup_row(const char * sp, char * dp, int n, long sb0, int ts)
+{
+    if (sb0 == ts) {
+        const long nb = (long) n * ts;
+        long i = 0;
+        if (pz_al16(sp) && pz_al16(dp)) {
+            for (; i + 16 <= nb; i += 16) {
+                *(uint4 *) (dp + i) = *(const uint4 *) (sp + i);
+            }
+        }
+        for (; i < nb; ++i) {
+            dp[i] = sp[i];
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const char * s = sp + (long) i * sb0;
+            char       * d = dp + (long) i * ts;
+            if (ts == 4) {
+                *(unsigned int *) d = *(const unsigned int *) s;
+            } else if (ts == 2) {
+                *(unsigned short *) d = *(const unsigned short *) s;
+            } else {
+                *d = *s;
+            }
+        }
+    }
+}
+
+// pzc_dup_bytes: copy a 4d tensor to a contiguous dst.
+//   S: source with dims ne0..ne3 and byte strides sb0..sb3 (s_off is its byte
+//     offset); D is contiguous with byte offset d_off; ts is the element size
+//     in bytes (1, 2 or 4). One work item per outer row (ne1*ne2*ne3 rows).
 void pzc_dup_bytes(const char * S, ulong s_off,
                    char       * D, ulong d_off,
                    long ne0, long ne1, long ne2, long ne3,
                    long sb0, long sb1, long sb2, long sb3,
-                   int ts, int nthreads)
+                   int ts)
 {
     const char * s = S + s_off;
     char       * d = D + d_off;
 
     const long gid = pz_gid();
-    const long total = ne0 * ne1 * ne2 * ne3;
+    const long rows = ne1 * ne2 * ne3;
 
-    for (long id = gid; id < total; id += nthreads) {
-        long i0, i1, i2, i3;
-        pz_unravel4(id, ne0, ne1, ne2, &i0, &i1, &i2, &i3);
+    for (long r = gid; r < rows; r += pz_nthreads()) {
+        long i1 = r % ne1; long t = r / ne1;
+        long i2 = t % ne2; long i3 = t / ne2;
 
-        const char * sp = s + i0*sb0 + i1*sb1 + i2*sb2 + i3*sb3;
-        char       * dp = d + id*ts;
+        const char * sp = s + i1 * sb1 + i2 * sb2 + i3 * sb3;
+        char       * dp = d + r * ne0 * ts;
 
-        for (int k = 0; k < ts; ++k) {
-            dp[k] = sp[k];
-        }
+        pz_dup_row(sp, dp, (int) ne0, sb0, ts);
     }
 
     flush();

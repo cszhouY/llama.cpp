@@ -22,6 +22,7 @@ The following sections describe how to build with different backends and options
 * [HIP](#hip)
 * [Vulkan](#vulkan)
 * [CANN](#cann)
+* [PZCL](#pzcl)
 * [ZenDNN](#zendnn)
 * [Arm® KleidiAI™](#arm-kleidiai)
 * [OpenCL](#opencl)
@@ -612,6 +613,72 @@ llama_init_from_model:       CANN compute buffer size =  1260.81 MiB
 ```
 
 For detailed info, such as model/device supports, CANN install, please refer to [llama.cpp for CANN](./backend/CANN.md).
+
+## PZCL
+
+PZCL provides acceleration for PEZY-SC3s devices. The backend uses the PEZY PZSDK to compile the kernel modules at build time and loads them at runtime.
+
+### Prerequisites
+
+- PEZY PZSDK installed. The default path is `/opt/pezy/pzsdk`; it must contain `bin/clang`, `bin/pzlink`, `lib/libpzcl` and `make/default_pzcl_kernel.mk`.
+- A PEZY-SC3s device with a working PZCL runtime/driver.
+
+### Compilation
+
+```bash
+cmake -B build -DGGML_PZCL=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+```
+
+Relevant CMake options:
+
+- `-DGGML_PZCL=ON` enable the PZCL backend (default `OFF`).
+- `-DGGML_PZCL_SDK_PATH=/path/to/pzsdk` path to the PEZY PZSDK (default `/opt/pezy/pzsdk`).
+- `-DGGML_PZCL_ARCH=sc3` kernel target architecture (default `sc3`).
+- `-DGGML_PZCL_PROFILE=ON` enable PZCL runtime kernel profiling (default `ON` for Debug builds, `OFF` otherwise).
+- `-DGGML_BACKEND_DL=ON` optional: build the backend as a dynamically loaded library.
+
+The build produces three kernel modules in `build/bin`:
+
+- `ggml-pzcl-kernel.pz` - general ops (mul_mat, dup, add/mul, rms_norm, rope, swiglu, soft_max, rows)
+- `ggml-pzcl-fa-kernel.pz` - flash attention forward and decode (optional, falls back to CPU when missing)
+- `ggml-pzcl-f32-kernel.pz` - f32/f16-weight GEMM
+
+The backend loads these modules from the directory of the executable or backend library. Their paths can be overridden with the environment variables `GGML_PZCL_KERNEL`, `GGML_PZCL_FA_KERNEL` and `GGML_PZCL_F32_KERNEL`. Set `GGML_PZCL_DISABLE=1` to disable the backend at runtime.
+
+### Testing
+
+List the available devices:
+
+```bash
+./build/bin/llama-cli --list-devices
+```
+
+Run inference on the PZCL device:
+
+```bash
+./build/bin/llama-cli -m PATH_TO_MODEL -p "Building a website can be done in 10 steps:" -ngl 99
+```
+
+Or benchmark with `llama-bench`:
+
+```bash
+./build/bin/llama-bench -m PATH_TO_MODEL -ngl 99
+```
+
+The PZCL backend is registered as device `PZCL0`. The startup log should contain a line such as:
+
+```text
+PEZY device 'PEZY-SC3s', work size ..., ... PEs
+```
+
+Correctness and performance tests:
+
+```bash
+./build/bin/test-pzcl-flash-attn
+./build/bin/test-pzcl-mul-mat-perf --k 1024 --m 512 --n 1024 --btype f16
+./build/bin/test-backend-ops
+```
 
 ## ZenDNN
 

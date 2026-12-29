@@ -1,37 +1,206 @@
 #include "pzc_common.h"
 
-// y = x / sqrt(mean(x^2) + eps), one work item per row
+// rms_norm is split across the 8 threads of a PE (shared local memory
+// reduction). When rows < PE count, one row is also split across G PEs
+// inside one City (G <= 16) and the PE partials are reduced through a
+// small global workspace with flush_L1 + sync_L2.
+#define PZ_RMS_MAX_G 16
+
+__attribute__((always_inline))
+static inline double * pz_rms_lm(void)
+{
+    return (double *) (((uintptr_t) get_local_mem_addr() + 63ul) & ~(uintptr_t) 63ul);
+}
+
+// largest power-of-two G: <=16, rows*G <= maxpid, and at least one float4 per worker
+static inline int pz_rms_pick_g(long rows, long n, long maxpid)
+{
+    if (rows >= maxpid || n < 32) {
+        return 1;
+    }
+    const long lim = maxpid / rows;
+    int g = 1;
+    while (g < PZ_RMS_MAX_G && (long) (g * 2) <= lim && (long) (g * 2) * 32 <= n) {
+        g *= 2;
+    }
+    return g;
+}
+
+// split row in float4 units; scalar tail goes to the last worker
+__attribute__((always_inline))
+static inline void pz_rms_part(long n, int w, int nw,
+                               int * kb, int * ke, int * kt0, int * kt1)
+{
+    const long n4 = n >> 2;
+    const long b4 = n4 * (long) w / (long) nw;
+    const long e4 = n4 * (long) (w + 1) / (long) nw;
+    *kb  = (int) (b4 * 4);
+    *ke  = (int) (e4 * 4);
+    *kt0 = 0;
+    *kt1 = 0;
+    if (w == nw - 1) {
+        *kt0 = (int) (n4 * 4);
+        *kt1 = (int) n;
+    }
+}
+
+__attribute__((always_inline))
+static inline double pz_rms_sum(const float * xp, int kb, int ke,
+                                int kt0, int kt1, int aligned)
+{
+    double sx = 0.0, sy = 0.0, sz = 0.0, sw = 0.0;
+    int k = kb;
+    if (aligned) {
+        for (; k + 4 <= ke; k += 4) {
+            const float4 v = *(const float4 *) (xp + k);
+            const double dx = (double) v.x;
+            const double dy = (double) v.y;
+            const double dz = (double) v.z;
+            const double dw = (double) v.w;
+            sx += dx * dx;
+            sy += dy * dy;
+            sz += dz * dz;
+            sw += dw * dw;
+        }
+    }
+    double s = (sx + sy) + (sz + sw);
+    for (; k < ke; ++k) {
+        const double d = (double) xp[k];
+        s += d * d;
+    }
+    for (k = kt0; k < kt1; ++k) {
+        const double d = (double) xp[k];
+        s += d * d;
+    }
+    return s;
+}
+
+__attribute__((always_inline))
+static inline void pz_rms_scale(const float * xp, float * yp,
+                                int kb, int ke, int kt0, int kt1,
+                                float scale, int aligned)
+{
+    const float4 sv = {scale, scale, scale, scale};
+    int k = kb;
+    if (aligned) {
+        for (; k + 4 <= ke; k += 4) {
+            *(float4 *) (yp + k) = *(const float4 *) (xp + k) * sv;
+        }
+    }
+    for (; k < ke; ++k) {
+        yp[k] = xp[k] * scale;
+    }
+    for (k = kt0; k < kt1; ++k) {
+        yp[k] = xp[k] * scale;
+    }
+}
+
+__attribute__((always_inline))
+static inline void pz_rms_unravel(long r, long ne1, long ne2,
+                                  long * i1, long * i2, long * i3)
+{
+    *i1 = r % ne1;
+    const long t = r / ne1;
+    *i2 = t % ne2;
+    *i3 = t / ne2;
+}
+
+// pzc_rms_norm_f32: Y = X / sqrt(mean(X^2) + eps) over dim0 (ne0).
+//   X, Y: shape [ne0, ne1, ne2, ne3] with byte strides xb*/yb* and offsets
+//   x_off/y_off; W: global workspace of maxpid doubles (w_off byte offset).
+//   Each row is split across the 8 threads of a PE; partial sums are reduced
+//   in LM (double part[8]) via flush_L1 + sync_lv(2). When rows < maxpid,
+//   a row is also split across G PEs of one City (G <= 16) and reduced through
+//   W via flush_L1 + sync_L2. Needs the 1024 B stack setting on the host.
 void pzc_rms_norm_f32(const float * X, ulong x_off,
                       float       * Y, ulong y_off,
+                      double      * W, ulong w_off,
                       long ne0, long ne1, long ne2, long ne3,
                       long xb1, long xb2, long xb3,
                       long yb1, long yb2, long yb3,
-                      float eps, int nthreads)
+                      float eps)
 {
     const char * x = (const char *) X + x_off;
     char       * y = (char *)       Y + y_off;
+    double     * ws = (double *)    ((char *) W + w_off);
 
-    const long gid = pz_gid();
-    const long rows = ne1 * ne2 * ne3;
+    const int  pid    = get_pid();
+    const int  tid    = get_tid();
+    const long maxpid = get_maxpid();
+    const long rows   = ne1 * ne2 * ne3;
+    const int  G      = pz_rms_pick_g(rows, ne0, maxpid);
+    double * const part = pz_rms_lm();
 
-    for (long r = gid; r < rows; r += nthreads) {
-        long i1 = r % ne1; long t = r / ne1;
-        long i2 = t % ne2; long i3 = t / ne2;
+    if (G == 1) {
+        for (long r = pid; r < rows; r += maxpid) {
+            long i1, i2, i3;
+            pz_rms_unravel(r, ne1, ne2, &i1, &i2, &i3);
 
-        const float * xr = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
-        float       * yr = (float *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+            const float * xp = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+            float       * yp = (float *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+            const int aligned = pz_al16(xp) && pz_al16(yp);
 
-        double sum = 0.0;
-        for (long i0 = 0; i0 < ne0; ++i0) {
-            const float v = xr[i0];
-            sum += (double) (v*v);
+            int kb, ke, kt0, kt1;
+            pz_rms_part(ne0, tid, 8, &kb, &ke, &kt0, &kt1);
+
+            part[tid] = pz_rms_sum(xp, kb, ke, kt0, kt1, aligned);
+            flush_L1();
+            __builtin_pz_sync_lv(2);
+
+            const double total = part[0] + part[1] + part[2] + part[3] +
+                                 part[4] + part[5] + part[6] + part[7];
+            __builtin_pz_sync_lv(2);
+
+            const float mean  = (float) (total / (double) ne0);
+            const float scale = 1.0f / sqrt(mean + eps);
+            pz_rms_scale(xp, yp, kb, ke, kt0, kt1, scale, aligned);
+        }
+    } else {
+        const long slot = (long) pid / G;
+        const int  lane = pid % G;
+        const int  active = slot < rows;
+        const int  nw = G * 8;
+        const int  w  = lane * 8 + tid;
+
+        const float * xp = 0;
+        float       * yp = 0;
+        int kb = 0, ke = 0, kt0 = 0, kt1 = 0;
+        int aligned = 0;
+
+        if (active) {
+            long i1, i2, i3;
+            pz_rms_unravel(slot, ne1, ne2, &i1, &i2, &i3);
+            xp = (const float *) (x + i1*xb1 + i2*xb2 + i3*xb3);
+            yp = (float *)       (y + i1*yb1 + i2*yb2 + i3*yb3);
+            aligned = pz_al16(xp) && pz_al16(yp);
+            pz_rms_part(ne0, w, nw, &kb, &ke, &kt0, &kt1);
+
+            part[tid] = pz_rms_sum(xp, kb, ke, kt0, kt1, aligned);
         }
 
-        const float mean  = (float) (sum / (double) ne0);
-        const float scale = 1.0f / sqrt(mean + eps);
+        flush_L1();
+        __builtin_pz_sync_lv(2);
 
-        for (long i0 = 0; i0 < ne0; ++i0) {
-            yr[i0] = xr[i0] * scale;
+        if (active) {
+            const double pe_sum = part[0] + part[1] + part[2] + part[3] +
+                                  part[4] + part[5] + part[6] + part[7];
+            if (tid == 0) {
+                ws[pid] = pe_sum;
+            }
+        }
+
+        flush_L1();
+        sync_L2();
+
+        if (active) {
+            double total = 0.0;
+            const long base = slot * G;
+            for (int j = 0; j < G; ++j) {
+                total += ws[base + j];
+            }
+            const float mean  = (float) (total / (double) ne0);
+            const float scale = 1.0f / sqrt(mean + eps);
+            pz_rms_scale(xp, yp, kb, ke, kt0, kt1, scale, aligned);
         }
     }
 

@@ -1,0 +1,46 @@
+#include "pzc_common.h"
+#include "pzc_mul_mat_f32.h"
+#include "pzc_mul_mat_mv_f32.h"
+
+// pzc_mul_mat_A_BT: D = A * B^T with A f32 and B f32.
+//   A: [K, M, a_ne_2, a_ne_3], B: [K, N, b_ne_2, b_ne_3], row-major k.
+//   D: f32 [M, N] per output plane, stored D[m * N + n]; outer dims of size 1
+//   broadcast (outer dim = max of A/B outer dim).
+//   M == 1 uses the vector-matrix path (one PE per output, 8 threads split K,
+//   reduce through LM). Other M uses the tiled path: each PE packs 32 B rows
+//   into LM as [k][n] and computes 2x16 f32 tiles per thread with inline asm,
+//   optionally reusing a packed B chunk across NA A-row layers.
+void pzc_mul_mat_A_BT(const float * A, ulong a_off,
+                      const float * B, ulong b_off,
+                      float * D, ulong d_off,
+                      int K, int M, int N,
+                      int a_ne_2, int a_ne_3,
+                      int b_ne_2, int b_ne_3)
+{
+    if (M == 1) {
+        pz_f32_run_A_BT_vm<float, float>(A, a_off, B, b_off, D, d_off, K, M, N,
+                                        a_ne_2, a_ne_3, b_ne_2, b_ne_3);
+        return;
+    }
+    pz_f32_run_A_BT<float, float>(A, a_off, B, b_off, D, d_off, K, M, N,
+                           a_ne_2, a_ne_3, b_ne_2, b_ne_3);
+}
+
+// pzc_mul_mat_f16_f32: same as pzc_mul_mat_A_BT with f16 B, converted to f32
+//   while packing the B tile into LM.
+void pzc_mul_mat_f16_f32(const float * A, ulong a_off,
+                         const half  * B, ulong b_off,
+                         float * D, ulong d_off,
+                         int K, int M, int N,
+                         int a_ne_2, int a_ne_3,
+                         int b_ne_2, int b_ne_3)
+{
+    if (M == 1) {
+        pz_f32_run_A_BT_vm<float, half>(A, a_off, B, b_off, D, d_off, K, M, N,
+                                       a_ne_2, a_ne_3, b_ne_2, b_ne_3);
+        return;
+    }
+    pz_f32_run_A_BT<float, half>(A, a_off, B, b_off, D, d_off, K, M, N,
+                          a_ne_2, a_ne_3, b_ne_2, b_ne_3);
+}
+
